@@ -3,7 +3,10 @@ const fs = require('fs');
 const path = require('path');
 const http = require('http');
 const noblox = require('noblox.js');
-const { Client, GatewayIntentBits, Events, ChannelType, SlashCommandBuilder } = require('discord.js');
+const {
+    Client, GatewayIntentBits, Events, ChannelType, SlashCommandBuilder,
+    ActionRowBuilder, ButtonBuilder, ButtonStyle, ComponentType
+} = require('discord.js');
 
 const GROUP_ID = parseInt(process.env.GROUP_ID, 10);
 const DISCORD_WEBHOOK_URL = process.env.DISCORD_WEBHOOK_URL;
@@ -16,8 +19,10 @@ const DISCORD_GUILD_ID = process.env.DISCORD_GUILD_ID;
 // so nobody can change their own rank. If it is empty, that check is switched off.
 const ROWIFI_TOKEN = process.env.ROWIFI_TOKEN;
 
-const BASE_RANK_ID = 1;
-const TARGET_RANK_ID = 2;
+// These are looked up by role NAME when the bot starts (and again whenever the group's roles are edited),
+// so renumbering roles in Roblox never breaks the bot. See GROUP ROLE SETUP below.
+let BASE_RANK_ID = 1; // the "Member" role
+let TARGET_RANK_ID = null; // "Police Recruit". Auto-ranking stays paused until this role is found
 const CHECK_INTERVAL_MS = 1500;
 const RANK_COOLDOWN_MS = 15000;
 const REPORT_INTERVAL_MS = 2 * 60 * 60 * 1000; // 2 hours
@@ -140,6 +145,138 @@ function saveState(state) {
 }
 
 // ==================================================
+// SAVED DATA: suspensions (with the old rank), rank-change history, cooldowns, the "already ranked" list.
+// Where it lives:
+//   * UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN set -> a free Upstash Redis database (survives every redeploy)
+//   * otherwise a file in DATA_DIR (survives restarts only on your own PC or a Render persistent disk)
+// If saved data can't be read at startup, nothing is written until it can, so old data is never overwritten.
+// ==================================================
+const UPSTASH_URL = (process.env.UPSTASH_REDIS_REST_URL || '').replace(/\/+$/, '');
+const UPSTASH_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN;
+const USE_UPSTASH = Boolean(UPSTASH_URL && UPSTASH_TOKEN);
+const DATA_FILE = path.join(DATA_DIR, 'repd-data.json');
+const DATA_KEY = 'repd-ranker-data';
+const MAX_HISTORY = 3000;
+
+function emptyData() {
+    return { suspensions: {}, cooldowns: {}, history: [], ranked: {} };
+}
+
+let data = emptyData();
+let dataReady = false; // true once the saved data was read (or there was none)
+let dataTimer = null;
+
+async function upstash(command) {
+    const res = await fetch(UPSTASH_URL, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${UPSTASH_TOKEN}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(command),
+        signal: AbortSignal.timeout(10000)
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok || json.error) throw new Error(json.error || `Upstash answered ${res.status}`);
+    return json.result;
+}
+
+// Returns the saved data, or null if nothing was saved yet. Throws if it could not be read.
+async function readSavedData() {
+    let raw = null;
+    if (USE_UPSTASH) raw = await upstash(['GET', DATA_KEY]);
+    else if (fs.existsSync(DATA_FILE)) raw = fs.readFileSync(DATA_FILE, 'utf8');
+    return raw ? { ...emptyData(), ...JSON.parse(raw) } : null;
+}
+
+// Combines saved data with changes made while it could not be read
+function mergeData(saved, local) {
+    return {
+        suspensions: { ...saved.suspensions, ...local.suspensions },
+        cooldowns: { ...saved.cooldowns, ...local.cooldowns },
+        history: [...saved.history, ...local.history].sort((a, b) => a.t - b.t).slice(-MAX_HISTORY),
+        ranked: { ...saved.ranked, ...local.ranked }
+    };
+}
+
+async function loadData() {
+    if (!USE_UPSTASH && process.env.RENDER) {
+        console.warn('[DATA] Saved data is kept in a local file, which Render wipes on every deploy. Set UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN to keep it permanently.');
+    }
+    for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+            const saved = await readSavedData();
+            if (saved) data = saved;
+            dataReady = true;
+            console.log(
+                `[DATA] Loaded saved data (${USE_UPSTASH ? 'Upstash' : 'local file'}): ` +
+                `${Object.keys(data.suspensions).length} suspension(s), ${data.history.length} history entries.`
+            );
+            return;
+        } catch (err) {
+            console.error(`[DATA] Could not read saved data (attempt ${attempt}/3):`, err?.message || err);
+            await sleep(2000 * attempt);
+        }
+    }
+    console.error('[DATA] Running WITHOUT saved data. Nothing will be written until it can be read, so old data is not overwritten.');
+    retryLoadLater();
+}
+
+function retryLoadLater() {
+    const timer = setTimeout(async () => {
+        try {
+            const saved = await readSavedData();
+            if (saved) data = mergeData(saved, data);
+            dataReady = true;
+            console.log('[DATA] Saved data could be read now. Saving is back on.');
+            await saveDataNow();
+        } catch (err) {
+            console.error('[DATA] Still can not read saved data:', err?.message || err);
+            retryLoadLater();
+        }
+    }, 2 * 60 * 1000);
+    timer.unref?.();
+}
+
+function saveDataSoon() {
+    if (dataTimer) return;
+    dataTimer = setTimeout(() => {
+        dataTimer = null;
+        saveDataNow();
+    }, 2000);
+    dataTimer.unref?.();
+}
+
+async function saveDataNow() {
+    if (!dataReady) return;
+    if (dataTimer) {
+        clearTimeout(dataTimer);
+        dataTimer = null;
+    }
+
+    // Drop old entries so the saved data stays small
+    const now = Date.now();
+    for (const [id, ts] of Object.entries(data.cooldowns)) {
+        if (now - ts > TARGET_COOLDOWN_MS) delete data.cooldowns[id];
+    }
+    for (const [id, ts] of Object.entries(data.ranked)) {
+        if (now - ts > RANKED_TTL_MS) delete data.ranked[id];
+    }
+
+    try {
+        const body = JSON.stringify(data);
+        if (USE_UPSTASH) await upstash(['SET', DATA_KEY, body]);
+        else fs.writeFileSync(DATA_FILE, body);
+    } catch (err) {
+        console.error('[DATA] Could not save:', err?.message || err);
+    }
+}
+
+// One line of rank history (who changed whom, when). Kept to the newest MAX_HISTORY entries.
+function addHistory(entry) {
+    data.history.push({ t: Date.now(), ...entry });
+    if (data.history.length > MAX_HISTORY) data.history.splice(0, data.history.length - MAX_HISTORY);
+    saveDataSoon();
+}
+
+// ==================================================
 // DISCORD (plain text only)
 // options.ping     - true lets the message actually ping users/roles (normal logs never ping)
 // options.attempts - how many times to try (shutdown uses fewer so it finishes in time)
@@ -253,6 +390,8 @@ async function handleShutdown(signal) {
     const hardExit = setTimeout(() => process.exit(0), 12000);
     hardExit.unref?.();
 
+    try { await saveDataNow(); } catch {} // keep suspensions, history and cooldowns
+
     try {
         await flushLogQueue(); // push out any rank lines that were still waiting
 
@@ -327,19 +466,91 @@ function scheduleReports() {
 }
 
 // ==================================================
+// GROUP ROLE SETUP
+// The group's roles are read ONCE at startup, cached, and read again only when they are edited
+// (the audit log shows "Update Roleset Rank" etc.) or the cache is 10 minutes old.
+// Ignored on purpose:
+//   * separator roles such as "=======Low Ranks=======" (any role whose name starts with "=")
+//   * any other role that shares rank 1 with the Member role (only the Member role counts as rank 1)
+// Looked up by name: Member (base), Police Recruit (auto-rank target) and Suspended.
+// ==================================================
+const BASE_ROLE_NAME = process.env.BASE_ROLE_NAME || 'Member';
+const TARGET_ROLE_NAME = process.env.TARGET_ROLE_NAME || 'Police Recruit';
+const SUSPEND_ROLE_NAME = process.env.SUSPEND_ROLE_NAME || 'Suspended';
+const ROLES_TTL_MS = 10 * 60 * 1000;
+
+const isSeparatorRole = (role) => /^\s*=/.test(String(role?.name || ''));
+const sameName = (a, b) => String(a || '').trim().toLowerCase() === String(b || '').trim().toLowerCase();
+
+let rolesCache = { at: 0, roles: [] };
+let lastRoleSetupTry = 0;
+let lastRoleSummary = '';
+
+// Drops separators and every rank-1 role except the Member role
+function cleanMainRoles(raw) {
+    const rankOne = raw.filter((r) => r.rank === 1 && !isSeparatorRole(r));
+    const base = rankOne.find((r) => sameName(r.name, BASE_ROLE_NAME)) || rankOne[0] || null;
+    return raw.filter((r) => !isSeparatorRole(r) && (r.rank !== 1 || r === base));
+}
+
+function applyRoleSetup(roles, ignoredCount) {
+    const base = roles.find((r) => r.rank === 1);
+    if (base) {
+        baseRoleSetId = base.id;
+        BASE_RANK_ID = base.rank;
+    } else {
+        console.warn('[ROLES] No Member role with rank 1 was found.');
+    }
+
+    const target = roles.find((r) => sameName(r.name, TARGET_ROLE_NAME));
+    TARGET_RANK_ID = target ? target.rank : null;
+    if (!target) console.warn(`[ROLES] No role named "${TARGET_ROLE_NAME}" was found, so auto-ranking is paused.`);
+
+    const suspended = roles.find((r) => sameName(r.name, SUSPEND_ROLE_NAME));
+    if (suspended) SUSPEND_RANK = suspended.rank;
+    else console.warn(`[ROLES] No role named "${SUSPEND_ROLE_NAME}" was found. /suspend keeps using rank ${SUSPEND_RANK}.`);
+
+    // Safety: never auto-rank new members into the suspended role
+    if (TARGET_RANK_ID !== null && TARGET_RANK_ID === SUSPEND_RANK) {
+        console.error(`[ROLES] "${TARGET_ROLE_NAME}" and "${SUSPEND_ROLE_NAME}" have the same rank. Auto-ranking is paused.`);
+        TARGET_RANK_ID = null;
+    }
+    // The lowest rank the commands may touch is the auto-rank target (so not Member, not Suspended)
+    if (TARGET_RANK_ID !== null) MIN_MANAGED_RANK = TARGET_RANK_ID;
+
+    const summary =
+        `${roles.length} roles, ${ignoredCount} ignored (separators / extra rank-1 roles). ` +
+        `Auto-rank: ${base ? `${base.name} (rank ${base.rank})` : '?'} -> ${target ? `${target.name} (rank ${target.rank})` : 'NOT FOUND'}. ` +
+        `Suspended: ${suspended ? `${suspended.name} (rank ${suspended.rank})` : `rank ${SUSPEND_RANK}`}.`;
+    if (summary !== lastRoleSummary) {
+        console.log(`[ROLES] ${summary}`);
+        lastRoleSummary = summary;
+    }
+}
+
+async function getGroupRoles(force = false) {
+    if (!force && rolesCache.roles.length && Date.now() - rolesCache.at < ROLES_TTL_MS) return rolesCache.roles;
+    lastRoleSetupTry = Date.now();
+    const raw = await withRetry(() => noblox.getRoles(GROUP_ID), 'getRoles');
+    const roles = cleanMainRoles(raw);
+    for (const k of Object.keys(roleNames)) delete roleNames[k]; // forget names from the old numbering
+    for (const r of roles) roleNames[r.rank] = r.name;
+    rolesCache = { at: Date.now(), roles };
+    applyRoleSetup(roles, raw.length - roles.length);
+    return roles;
+}
+
+// ==================================================
 // RANKING LOGIC
 // ==================================================
 async function getRank1Members() {
     try {
-        if (!baseRoleSetId) {
-            const roles = await withRetry(() => noblox.getRoles(GROUP_ID), 'getRoles');
-            const baseRole = roles.find((r) => r.rank === BASE_RANK_ID);
-            if (!baseRole) {
-                throw new Error(`Role for Rank ${BASE_RANK_ID} not found.`);
-            }
-            baseRoleSetId = baseRole.id;
-            for (const r of roles) roleNames[r.rank] = r.name;
-            console.log(`[SYSTEM] Rank ${BASE_RANK_ID} roleset ID: ${baseRoleSetId}`);
+        if (!baseRoleSetId || TARGET_RANK_ID === null) {
+            // Not set up yet (or the target role is missing). Try again at most once a minute.
+            if (Date.now() - lastRoleSetupTry < 60 * 1000) return null;
+            await getGroupRoles(true);
+            if (!baseRoleSetId) throw new Error('The Member role (rank 1) was not found.');
+            if (TARGET_RANK_ID === null) throw new Error(`No role named "${TARGET_ROLE_NAME}" was found, auto-ranking is paused.`);
         }
 
         const members = await withRetry(
@@ -362,6 +573,8 @@ try { rankedBefore = JSON.parse(fs.readFileSync(RANKED_FILE, 'utf8')); } catch {
 
 function saveRanked() {
     try { fs.writeFileSync(RANKED_FILE, JSON.stringify(rankedBefore)); } catch {}
+    data.ranked = rankedBefore;
+    saveDataSoon();
 }
 
 function markRanked(userId) {
@@ -379,6 +592,7 @@ let baselineDone = !BASELINE_ON_START;
 
 // Returns true if it actually called the Roblox API (so the caller can pace itself)
 async function rankMember(userId, username) {
+    if (TARGET_RANK_ID === null) return false; // target role not found: auto-ranking is paused
     if (processingSet.has(userId)) return false;
 
     const prev = rankedBefore[userId];
@@ -439,8 +653,9 @@ async function checkAuditLog() {
     isAuditing = true;
 
     try {
-        const roles = await withRetry(() => noblox.getRoles(GROUP_ID), 'getRoles');
+        const roles = await getGroupRoles(); // cached, so this no longer calls Roblox every 30 seconds
         const roleById = new Map(roles.map((r) => [Number(r.id), r]));
+        let rolesChanged = false;
 
         const log = await withRetry(
             () => noblox.getAuditLog(GROUP_ID, '', undefined, 'Desc', 25),
@@ -478,6 +693,12 @@ async function checkAuditLog() {
                 continue;
             }
 
+            // Edits to the role list itself (e.g. "Update Roleset Rank"): reload the roles once, no log line
+            if (kind.includes('roleset')) {
+                rolesChanged = true;
+                continue;
+            }
+
             if (kind !== 'changerank') {
                 console.log(`[AUDIT RAW] ${entry.actionType} | actor=${entry.actor?.user?.username} | ${JSON.stringify(d)}`);
                 continue;
@@ -497,6 +718,11 @@ async function checkAuditLog() {
             console.log(`[AUDIT] ${target}: ${fromName} -> ${toName} (${type})`);
             queueRankLog(target, fromName, toName, type);
         }
+        if (rolesChanged) {
+            await getGroupRoles(true);
+            console.log('[ROLES] The group roles were edited, so the role list was reloaded.');
+        }
+
         // Pair up assigned/unassigned roles into one "Old -> New" line
         for (const [tid, p] of pendingRoles) {
             const both = p.assigned && p.unassigned;
@@ -539,8 +765,8 @@ let discordClient = null;
 // ==================================================
 const EPHEMERAL = 64; // only the person who used the command sees the reply
 
-const MIN_MANAGED_RANK = 2; // nobody below this rank can be changed with the commands
-const SUSPEND_RANK = 3; // the rank /suspend puts people in
+let MIN_MANAGED_RANK = 3; // nobody below this rank can be changed with the commands (set from the "Police Recruit" role at startup)
+let SUSPEND_RANK = 2; // the rank /suspend puts people in (set from the "Suspended" role at startup)
 // Where suspension reasons are posted. Set SUSPEND_THREAD_ID in your environment to the ID of the thread
 // (the last number in the thread's link). The value below is only used if the variable is missing.
 const SUSPEND_TARGET_ID = process.env.SUSPEND_THREAD_ID || '1574647908245045311';
@@ -556,12 +782,23 @@ const TARGET_COOLDOWN_MS = 10 * 60 * 1000; // the same member can't have their r
 // setRankOnly: ranks that skip rules hide from /promote and /demote but this tier may set with /setrank.
 const PERMISSION_TIERS = [
     {
+        key: 'cop',
+        label: 'Chief of Police',
+        roleId: '1523857551916269568',
+        maxRank: 34, // up to Assistant Chief
+        skipRanks: [],
+        hiddenRanks: [30, 31], // Developer and Head Developer: never shown, never changed
+        setRankOnly: [],
+        bypassTargetCooldown: true
+    },
+    {
         key: 'chief',
         label: 'Chief Rank',
         roleId: '1523857118531158136',
-        maxRank: 28,
-        skipRanks: [3, 4, 5, 6, 7, 13, 18, 23],
-        setRankOnly: [5, 6],
+        maxRank: 28, // up to Advisor, any role in between
+        skipRanks: [],
+        hiddenRanks: [],
+        setRankOnly: [],
         bypassTargetCooldown: true // Chief Rank can fix a mistake straight away
     },
     {
@@ -569,7 +806,8 @@ const PERMISSION_TIERS = [
         label: 'Police HQ',
         roleId: '1523856189983559761',
         maxRank: 22,
-        skipRanks: [3, 4, 5, 6, 7, 13, 18],
+        skipRanks: [4, 5, 6],
+        hiddenRanks: [],
         setRankOnly: [],
         bypassTargetCooldown: false
     }
@@ -583,23 +821,22 @@ function getTier(interaction) {
 
 // A rank on the normal promote/demote ladder for this tier
 function isLadderRank(tier, rank) {
-    return rank >= MIN_MANAGED_RANK && rank <= tier.maxRank && !tier.skipRanks.includes(rank);
+    return (
+        rank >= MIN_MANAGED_RANK &&
+        rank <= tier.maxRank &&
+        rank !== SUSPEND_RANK &&
+        !tier.skipRanks.includes(rank) &&
+        !(tier.hiddenRanks || []).includes(rank)
+    );
 }
 
 // A rank this tier may set with /setrank (ladder + its special ranks)
 function isSettableRank(tier, rank) {
+    if ((tier.hiddenRanks || []).includes(rank)) return false;
     return isLadderRank(tier, rank) || tier.setRankOnly.includes(rank);
 }
 
 // Group roles are cached so commands and autocomplete don't hit Roblox every time
-let rolesCache = { at: 0, roles: [] };
-async function getGroupRoles(force = false) {
-    if (!force && rolesCache.roles.length && Date.now() - rolesCache.at < 5 * 60 * 1000) return rolesCache.roles;
-    const roles = await withRetry(() => noblox.getRoles(GROUP_ID), 'getRoles');
-    for (const r of roles) roleNames[r.rank] = r.name;
-    rolesCache = { at: Date.now(), roles };
-    return roles;
-}
 
 // Simple per-person limit so one account can't mass-change ranks
 const actionTimes = new Map();
@@ -693,6 +930,12 @@ async function flagMisuse(interaction, tier, kind, detail = '', ctx = null) {
 
 // Remembers when each member's rank was last changed with a command (resets when the bot restarts)
 const targetLastChanged = new Map();
+function markTargetChanged(userId) {
+    const now = Date.now();
+    targetLastChanged.set(userId, now);
+    data.cooldowns[userId] = now;
+    saveDataSoon();
+}
 
 // Posts the suspension record. Returns { channel, url } so follow-up notes can go in the same place.
 // Normal case: SUSPEND_THREAD_ID is an existing thread, and the record is posted as a message in it.
@@ -735,8 +978,7 @@ async function postStaffLog(interaction, tier, command, name, userId, fromName, 
         const thread = await getStaffLogThread();
         if (!thread) return;
 
-        const icon = type === 'promotion' ? '🟢' : '🔴';
-        const label = type === 'promotion' ? 'Promotion' : 'Demotion';
+        const [icon, label] = type === 'promotion' ? ['🟢', 'Promotion'] : type === 'unsuspension' ? ['🟢', 'Unsuspension'] : ['🔴', 'Demotion'];
         await thread.send({
             content:
                 `${icon} **${label}**: **${name}** (Roblox ID ${userId}): ${fromName} → **${toName}**\n` +
@@ -745,6 +987,69 @@ async function postStaffLog(interaction, tier, command, name, userId, fromName, 
         });
     } catch (err) {
         console.error('[STAFF LOG] Could not post:', err?.message || err);
+    }
+}
+
+// ---- small helpers for suspension lengths ----
+const MIN_SUSPEND_MS = 10 * 60 * 1000;
+const MAX_SUSPEND_MS = 90 * 24 * 60 * 60 * 1000;
+
+// "12h", "3d", "2 weeks", "30 min" -> milliseconds. Returns null if it can't be read or is out of range.
+function parseDuration(text) {
+    const m = String(text || '').trim().toLowerCase().match(/^(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks)$/);
+    if (!m) return null;
+    const unit = m[2][0] === 'm' ? 60 * 1000 : m[2][0] === 'h' ? 3600 * 1000 : m[2][0] === 'd' ? 86400 * 1000 : 7 * 86400 * 1000;
+    const ms = Number(m[1]) * unit;
+    return ms >= MIN_SUSPEND_MS && ms <= MAX_SUSPEND_MS ? ms : null;
+}
+
+function formatDuration(ms) {
+    const days = Math.floor(ms / 86400000);
+    const hours = Math.floor((ms % 86400000) / 3600000);
+    const minutes = Math.floor((ms % 3600000) / 60000);
+    const parts = [];
+    if (days) parts.push(`${days} day${days === 1 ? '' : 's'}`);
+    if (hours) parts.push(`${hours} hour${hours === 1 ? '' : 's'}`);
+    if (minutes && !days) parts.push(`${minutes} minute${minutes === 1 ? '' : 's'}`);
+    return parts.join(' ') || '0 minutes';
+}
+
+// Shows "Confirm / Cancel" buttons and waits up to 60 seconds. Only the person who ran the command can answer.
+async function askConfirm(interaction, text) {
+    const row = new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId('confirm').setLabel('Confirm').setStyle(ButtonStyle.Success),
+        new ButtonBuilder().setCustomId('cancel').setLabel('Cancel').setStyle(ButtonStyle.Secondary)
+    );
+    const message = await interaction.editReply({
+        content: `${text}\n\nConfirm within 60 seconds. Nothing has been changed yet.`,
+        components: [row],
+        allowedMentions: { parse: [] }
+    });
+    try {
+        const click = await message.awaitMessageComponent({
+            componentType: ComponentType.Button,
+            time: 60 * 1000,
+            filter: (i) => i.user.id === interaction.user.id
+        });
+        const ok = click.customId === 'confirm';
+        await click.update({ content: ok ? '⏳ Working on it...' : 'Cancelled. Nothing was changed.', components: [] });
+        return ok;
+    } catch {
+        await interaction.editReply({ content: 'No answer in time. Nothing was changed.', components: [] }).catch(() => {});
+        return false;
+    }
+}
+
+const CONFIRM_COMMANDS = ['setrank', 'suspend', 'unsuspend']; // commands that ask "are you sure?" first
+
+// Adds a note to the thread where a suspension was recorded (if it can still be found)
+async function postRecordNote(rec, text) {
+    try {
+        if (!rec?.recordChannelId || !discordClient) return;
+        const channel = await discordClient.channels.fetch(rec.recordChannelId);
+        if (channel && channel.isTextBased()) await channel.send({ content: text, allowedMentions: { parse: [] } });
+    } catch (err) {
+        console.warn('[SUSPEND] Could not post a note in the suspension thread:', err?.message || err);
     }
 }
 
@@ -765,17 +1070,28 @@ async function handleRankCommand(interaction, command) {
     }
 
     await interaction.deferReply();
-    const reply = (msg) => interaction.editReply({ content: msg, allowedMentions: { parse: [] } });
+    const reply = (msg) => interaction.editReply({ content: msg, components: [], allowedMentions: { parse: [] } });
 
     const typedName = interaction.options.getString('username', true).trim();
-    const wantedRank = command === 'setrank' ? interaction.options.getInteger('rank', true) : null;
+    const wantedRank =
+        command === 'setrank' ? interaction.options.getInteger('rank', true)
+        : command === 'unsuspend' ? interaction.options.getInteger('rank')
+        : null;
     const reason = command === 'suspend' ? interaction.options.getString('reason', true).trim() : null;
+    const durationText = command === 'suspend' ? interaction.options.getString('duration') : null;
 
+    let suspendMs = null;
+    if (durationText) {
+        suspendMs = parseDuration(durationText);
+        if (suspendMs === null) {
+            return reply(`I could not read the length "${durationText}". Use something like 12h, 3d or 2w (between 10 minutes and 90 days). Nobody was suspended.`);
+        }
+    }
     if (reason !== null && reason.length < MIN_REASON_LENGTH) {
         return reply(`Please give a proper reason (at least ${MIN_REASON_LENGTH} characters). Nobody was suspended.`);
     }
     if (wantedRank !== null && !isSettableRank(tier, wantedRank)) {
-        await flagMisuse(interaction, tier, 'over_limit', `Tried /setrank to rank ${wantedRank}`);
+        await flagMisuse(interaction, tier, 'over_limit', `Tried /${command} to rank ${wantedRank}`);
         return reply(`Your **${tier.label}** role is not allowed to set rank ${wantedRank}.`);
     }
 
@@ -807,8 +1123,8 @@ async function handleRankCommand(interaction, command) {
             }
         }
 
-        // Same member can't be ranked again too soon (suspensions are never blocked by this)
-        if (command !== 'suspend' && !tier.bypassTargetCooldown) {
+        // Same member can't be ranked again too soon (suspending and unsuspending are never blocked by this)
+        if (command !== 'suspend' && command !== 'unsuspend' && !tier.bypassTargetCooldown) {
             const last = targetLastChanged.get(userId);
             if (last && Date.now() - last < TARGET_COOLDOWN_MS) {
                 const until = Math.ceil((last + TARGET_COOLDOWN_MS) / 1000);
@@ -839,23 +1155,27 @@ async function handleRankCommand(interaction, command) {
             if (currentRank === 0) return reply(`**${name}** is not in the group.`);
             if (currentRank >= botRank) return reply(`I can't change **${name}**: their rank is equal to or higher than mine.`);
 
-            if (currentRank === SUSPEND_RANK) {
+            if (command === 'unsuspend') {
+                if (currentRank !== SUSPEND_RANK) return reply(`**${name}** is not suspended (they are ${nameOf(currentRank)}).`);
+            } else if (currentRank === SUSPEND_RANK) {
                 return reply(
                     command === 'suspend'
                         ? `**${name}** is already suspended.`
-                        : `**${name}** is suspended (rank ${SUSPEND_RANK}). Ranks of suspended members can't be changed with this command.`
+                        : `**${name}** is suspended (rank ${SUSPEND_RANK}). Use /unsuspend first.`
                 );
             }
 
             // Promote/demote only work from a rank on the ladder. /setrank and /suspend may also touch special ranks.
-            const canTouchCurrent = command === 'promote' || command === 'demote'
-                ? isLadderRank(tier, currentRank)
-                : isSettableRank(tier, currentRank);
-            if (!canTouchCurrent) {
-                await flagMisuse(interaction, tier, 'over_limit', `Tried /${command} on ${name} (rank ${currentRank})`);
-                return reply(
-                    `**${name}** is ${nameOf(currentRank)} (rank ${currentRank}). Your **${tier.label}** role is not allowed to change members at that rank.`
-                );
+            if (command !== 'unsuspend') {
+                const canTouchCurrent = command === 'promote' || command === 'demote'
+                    ? isLadderRank(tier, currentRank)
+                    : isSettableRank(tier, currentRank);
+                if (!canTouchCurrent) {
+                    await flagMisuse(interaction, tier, 'over_limit', `Tried /${command} on ${name} (rank ${currentRank})`);
+                    return reply(
+                        `**${name}** is ${nameOf(currentRank)} (rank ${currentRank}). Your **${tier.label}** role is not allowed to change members at that rank.`
+                    );
+                }
             }
 
             // ---- 5. Work out the new rank ----
@@ -873,6 +1193,17 @@ async function handleRankCommand(interaction, command) {
                 if (!roleOf(toRank)) return reply(`There is no rank ${toRank} in the group.`);
                 if (toRank === currentRank) return reply(`**${name}** is already ${nameOf(toRank)}.`);
                 if (toRank === SUSPEND_RANK) return reply('Use /suspend to suspend someone.');
+            } else if (command === 'unsuspend') {
+                toRank = wantedRank ?? (data.suspensions[userId] ? resolveSavedRank(data.suspensions[userId], roles) : undefined);
+                if (toRank === undefined || toRank === null) {
+                    return reply(`I have no saved record of **${name}**'s old rank. Run /unsuspend again and pick the rank to give them.`);
+                }
+                if (!isSettableRank(tier, toRank)) {
+                    return reply(
+                        `Their old rank (${nameOf(toRank)}, rank ${toRank}) is above what your **${tier.label}** role can set. Ask a Chief Rank to unsuspend them.`
+                    );
+                }
+                if (!roleOf(toRank)) return reply(`There is no rank ${toRank} in the group.`);
             } else {
                 toRank = SUSPEND_RANK;
                 if (!roleOf(toRank)) return reply(`The suspension rank (${SUSPEND_RANK}) does not exist in the group.`);
@@ -880,10 +1211,31 @@ async function handleRankCommand(interaction, command) {
 
             if (toRank >= botRank) return reply(`I can't set **${name}** to ${nameOf(toRank)}: that rank is equal to or higher than mine.`);
 
-            const type = command === 'suspend' ? 'suspension' : toRank > currentRank ? 'promotion' : 'demotion';
-            let record = null;
+            const type =
+                command === 'suspend' ? 'suspension'
+                : command === 'unsuspend' ? 'unsuspension'
+                : toRank > currentRank ? 'promotion'
+                : 'demotion';
 
-            // ---- 6. Suspensions need a written record BEFORE anything changes ----
+            // ---- 6. Big changes ask "are you sure?" first ----
+            if (CONFIRM_COMMANDS.includes(command)) {
+                const summary =
+                    command === 'suspend'
+                        ? `Suspend **${name}** (${nameOf(currentRank)}) ${suspendMs ? `for **${formatDuration(suspendMs)}**` : 'until further notice'}?\n**Reason:** ${reason}`
+                        : command === 'unsuspend'
+                            ? `Unsuspend **${name}** and set them to **${nameOf(toRank)}**?`
+                            : `Set **${name}** from **${nameOf(currentRank)}** to **${nameOf(toRank)}**?`;
+                const confirmed = await askConfirm(interaction, summary);
+                if (!confirmed) return;
+
+                // Their rank may have changed while the buttons were showing
+                const rankNow = await withRetry(() => noblox.getRankInGroup(GROUP_ID, userId), `getRankInGroup ${userId}`);
+                if (rankNow !== currentRank) return reply(`**${name}**'s rank changed while you were confirming. Nothing was changed. Run the command again.`);
+            }
+
+            // ---- 7. Suspensions need a written record BEFORE anything changes ----
+            let record = null;
+            const endsAt = command === 'suspend' && suspendMs ? Date.now() + suspendMs : null;
             if (command === 'suspend') {
                 const date = new Date().toISOString().slice(0, 10);
                 const title = `Suspension | ${name} | ${date}`.slice(0, 100);
@@ -893,6 +1245,7 @@ async function handleRankCommand(interaction, command) {
                     `**Rank before:** ${nameOf(currentRank)} (rank ${currentRank})\n` +
                     `**Suspended by:** <@${interaction.user.id}> (${tier.label})\n` +
                     `**Time:** <t:${Math.floor(Date.now() / 1000)}:F>\n` +
+                    `**Length:** ${endsAt ? `${formatDuration(suspendMs)} (ends <t:${Math.floor(endsAt / 1000)}:F>)` : 'Until further notice'}\n` +
                     `**Reason:** ${reason}`;
                 try {
                     record = await postSuspensionRecord(title, recordText);
@@ -905,7 +1258,7 @@ async function handleRankCommand(interaction, command) {
                 }
             }
 
-            // ---- 7. Change the rank ----
+            // ---- 8. Change the rank ----
             try {
                 await withRetry(() => noblox.setRank(GROUP_ID, userId, toRank), `setRank ${userId}`);
             } catch (err) {
@@ -915,24 +1268,61 @@ async function handleRankCommand(interaction, command) {
             }
 
             recordAction(interaction.user.id);
-            if (command !== 'suspend') targetLastChanged.set(userId, Date.now());
+            if (command !== 'suspend' && command !== 'unsuspend') markTargetChanged(userId);
             recentlyRanked.set(userId, Date.now());
             if (currentRank === BASE_RANK_ID || toRank === BASE_RANK_ID) markRanked(userId);
 
-            // ---- 8. Log it (same format as the other rank logs; who ran the command goes to the console) ----
+            // Remember suspensions so /unsuspend (or the timer) can put the old rank back
+            let closedSuspension = null;
+            if (command === 'suspend') {
+                data.suspensions[userId] = {
+                    userId, name,
+                    previousRank: currentRank,
+                    previousRankName: nameOf(currentRank),
+                    by: interaction.user.id,
+                    byLabel: tier.label,
+                    reason,
+                    at: Date.now(),
+                    until: endsAt,
+                    recordUrl: record.url,
+                    recordChannelId: record.channel.id
+                };
+                saveDataSoon();
+            } else if (command === 'unsuspend') {
+                closedSuspension = data.suspensions[userId] || null;
+                delete data.suspensions[userId];
+                saveDataSoon();
+            }
+
+            // ---- 9. Log it (same format as the other rank logs; who ran the command goes to the staff log) ----
             queueRankLog(name, nameOf(currentRank), nameOf(toRank), type);
+            addHistory({
+                userId, name, group: 'main', type,
+                from: nameOf(currentRank), to: nameOf(toRank), fromRank: currentRank, toRank,
+                by: interaction.user.id, cmd: command
+            });
             console.log(
                 `[COMMAND] ${interaction.user.tag} (${interaction.user.id}, ${tier.label}) ${type}: ` +
                 `${name} (${userId}) ${nameOf(currentRank)} -> ${nameOf(toRank)}`
             );
             if (record) await record.channel.send(`✅ **${name}** was moved to **${nameOf(toRank)}**.`).catch(() => {});
+            if (closedSuspension) {
+                await postRecordNote(closedSuspension, `✅ Unsuspended by <@${interaction.user.id}> (${tier.label}): **${name}** was set to **${nameOf(toRank)}**.`);
+            }
             if (command !== 'suspend') {
                 // Suspensions already name the staff member in the suspension thread
                 await postStaffLog(interaction, tier, command, name, userId, nameOf(currentRank), nameOf(toRank), type);
             }
 
             const arrow = `${nameOf(currentRank)} → **${nameOf(toRank)}**`;
-            if (command === 'suspend') return reply(`🚫 Suspended **${name}**: ${arrow}\nRecord: ${record.url}`);
+            if (command === 'suspend') {
+                return reply(
+                    `🚫 Suspended **${name}**: ${arrow}\n` +
+                    `${endsAt ? `Length: ${formatDuration(suspendMs)}, ends <t:${Math.floor(endsAt / 1000)}:R>` : 'Length: until further notice'}\n` +
+                    `Record: ${record.url}`
+                );
+            }
+            if (command === 'unsuspend') return reply(`✅ Unsuspended **${name}**: ${arrow}`);
             return reply(`${type === 'promotion' ? '✅ Promoted' : '⬇️ Demoted'} **${name}**: ${arrow}`);
         } finally {
             processingSet.delete(userId);
@@ -940,6 +1330,216 @@ async function handleRankCommand(interaction, command) {
     } catch (err) {
         console.error(`[COMMAND] ${command} failed:`, err?.errors || err?.message || err);
         await reply('Something went wrong. Nothing was changed unless a confirmation above says so. Check the console for details.').catch(() => {});
+    }
+}
+
+// If roles were renumbered since a suspension was saved, find the old rank again by its name
+function resolveSavedRank(rec, roles) {
+    const byName = rec.previousRankName ? roles.find((r) => sameName(r.name, rec.previousRankName)) : null;
+    return byName ? byName.rank : rec.previousRank;
+}
+
+// ---- Timed suspensions: ends them automatically and puts the old rank back ----
+const autoUnsuspending = new Set();
+
+async function autoUnsuspend(rec) {
+    processingSet.add(rec.userId);
+    try {
+        const roles = await getGroupRoles();
+        const nameOf = (rank) => roles.find((r) => r.rank === rank)?.name || `Rank ${rank}`;
+        const [botRank, currentRank] = await Promise.all([
+            withRetry(() => noblox.getRankInGroup(GROUP_ID, auditBotId), 'getRankInGroup bot'),
+            withRetry(() => noblox.getRankInGroup(GROUP_ID, rec.userId), `getRankInGroup ${rec.userId}`)
+        ]);
+
+        if (currentRank !== SUSPEND_RANK) {
+            // Someone already changed their rank by hand, so there is nothing to restore
+            delete data.suspensions[rec.userId];
+            saveDataSoon();
+            await postRecordNote(rec, `ℹ️ The suspension timer for **${rec.name}** ended, but they are no longer suspended (their rank was changed by hand). Record closed.`);
+            return;
+        }
+
+        const toRank = resolveSavedRank(rec, roles);
+        const canRestore = roles.some((r) => r.rank === toRank) && toRank < botRank;
+        let failure = canRestore ? null : `I am not allowed to set rank ${toRank} (${nameOf(toRank)}).`;
+        if (!failure) {
+            try {
+                await withRetry(() => noblox.setRank(GROUP_ID, rec.userId, toRank), `setRank ${rec.userId}`);
+            } catch (err) {
+                failure = err?.message || 'Roblox refused the change.';
+            }
+        }
+
+        if (failure) {
+            console.error(`[SUSPEND] Auto-unsuspend failed for ${rec.name} (${rec.userId}):`, failure);
+            rec.retryAfter = Date.now() + 30 * 60 * 1000;
+            if (!rec.alerted) {
+                rec.alerted = true;
+                const thread = await getStaffLogThread().catch(() => null);
+                await thread?.send({
+                    content: `⚠️ <@&${CHIEF_ROLE_ID}> The suspension of **${rec.name}** has ended, but I could not restore their rank (${failure}). Please set them to **${nameOf(toRank)}** by hand.`,
+                    allowedMentions: { roles: [CHIEF_ROLE_ID], parse: [] }
+                }).catch(() => {});
+            }
+            saveDataSoon();
+            return;
+        }
+
+        delete data.suspensions[rec.userId];
+        saveDataSoon();
+        recentlyRanked.set(rec.userId, Date.now());
+        queueRankLog(rec.name, nameOf(SUSPEND_RANK), nameOf(toRank), 'unsuspension');
+        addHistory({
+            userId: rec.userId, name: rec.name, group: 'main', type: 'unsuspension',
+            from: nameOf(SUSPEND_RANK), to: nameOf(toRank), fromRank: SUSPEND_RANK, toRank,
+            by: null, cmd: 'timer'
+        });
+        console.log(`[SUSPEND] Suspension ended: ${rec.name} (${rec.userId}) restored to ${nameOf(toRank)}`);
+        await postRecordNote(rec, `⏰ The suspension of **${rec.name}** ended automatically. They were set back to **${nameOf(toRank)}**.`);
+    } finally {
+        processingSet.delete(rec.userId);
+    }
+}
+
+async function checkExpiredSuspensions() {
+    if (!discordClient || isShuttingDown || !dataReady) return;
+    const now = Date.now();
+    for (const rec of Object.values(data.suspensions)) {
+        if (!rec.until || rec.until > now) continue;
+        if (rec.retryAfter && rec.retryAfter > now) continue;
+        if (autoUnsuspending.has(rec.userId) || processingSet.has(rec.userId)) continue;
+
+        autoUnsuspending.add(rec.userId);
+        try {
+            await autoUnsuspend(rec);
+        } catch (err) {
+            console.error('[SUSPEND] Auto-unsuspend error:', err?.message || err);
+        } finally {
+            autoUnsuspending.delete(rec.userId);
+        }
+    }
+}
+
+// ---- /profile and /promotionhistory ----
+// Main server: Police HQ and Chief Rank. Divisional server: anyone with access to at least one unit.
+function canViewProfiles(interaction) {
+    if (interaction.guildId === DISCORD_GUILD_ID) return Boolean(getTier(interaction));
+    if (interaction.guildId === DIV_GUILD_ID) return Object.values(DIVISIONS).some((d) => divAccessFor(interaction.member, d));
+    return false;
+}
+
+async function findRobloxUser(typedName) {
+    try {
+        const id = Number(await withRetry(() => noblox.getIdFromUsername(typedName), `getIdFromUsername ${typedName}`));
+        if (!id) return null;
+        const name = await withRetry(() => noblox.getUsernameFromId(id), `getUsernameFromId ${id}`).catch(() => typedName);
+        return { userId: id, name };
+    } catch {
+        return null;
+    }
+}
+
+const HISTORY_LABELS = {
+    promotion: ['🟢', 'Promotion'],
+    demotion: ['🔴', 'Demotion'],
+    suspension: ['🚫', 'Suspension'],
+    unsuspension: ['🟢', 'Unsuspension']
+};
+
+async function handleProfile(interaction) {
+    if (!canViewProfiles(interaction)) {
+        await interaction.reply({ content: 'You do not have permission to use this command.', flags: EPHEMERAL });
+        return;
+    }
+    await interaction.deferReply({ flags: EPHEMERAL });
+    const reply = (msg) => interaction.editReply({ content: msg, allowedMentions: { parse: [] } });
+
+    try {
+        const user = await findRobloxUser(interaction.options.getString('username', true).trim());
+        if (!user) return reply('Could not find that Roblox user.');
+
+        const groups = [
+            { label: 'Main REPD', groupId: GROUP_ID, getRoles: () => getGroupRoles() },
+            ...Object.values(DIVISIONS).map((d) => ({ label: d.short, groupId: d.groupId, getRoles: () => getRolesFor(d.groupId) }))
+        ];
+        const results = await Promise.all(
+            groups.map(async (g) => {
+                try {
+                    const [rank, roles] = await Promise.all([
+                        withRetry(() => noblox.getRankInGroup(g.groupId, user.userId), `getRankInGroup ${g.label} ${user.userId}`),
+                        g.getRoles()
+                    ]);
+                    if (rank === 0) return { label: g.label, rank, text: 'not a member' };
+                    return { label: g.label, rank, text: `${roles.find((r) => r.rank === rank)?.name || 'Rank ' + rank} (rank ${rank})` };
+                } catch {
+                    return { label: g.label, rank: null, text: 'could not be checked' };
+                }
+            })
+        );
+
+        const lines = [`**${user.name}** (Roblox ID ${user.userId})`, ...results.map((r) => `**${r.label}:** ${r.text}`)];
+
+        const mainRank = results[0].rank;
+        const sus = data.suspensions[user.userId];
+        if (mainRank === SUSPEND_RANK || sus) {
+            lines.push('');
+            if (sus) {
+                lines.push(
+                    `🚫 **Suspended**${mainRank !== SUSPEND_RANK && mainRank !== null ? ' (record exists, but their rank is no longer the suspension rank)' : ''}`,
+                    `Since <t:${Math.floor(sus.at / 1000)}:R> by <@${sus.by}> (${sus.byLabel})`,
+                    `Length: ${sus.until ? `ends <t:${Math.floor(sus.until / 1000)}:R>` : 'until further notice'}`,
+                    `Old rank: ${sus.previousRankName} (rank ${sus.previousRank})`,
+                    `Reason: ${sus.reason}`,
+                    `Record: ${sus.recordUrl}`
+                );
+            } else {
+                lines.push('🚫 **Suspended** (no saved record, so the old rank is unknown)');
+            }
+        }
+
+        const last = [...data.history].reverse().find((h) => h.userId === user.userId);
+        if (last) {
+            const [icon, label] = HISTORY_LABELS[last.type] || ['•', last.type];
+            lines.push('', `Last change: ${icon} ${label}${last.group !== 'main' ? ` (${last.group})` : ''}: ${last.from} → ${last.to}${last.by ? ` by <@${last.by}>` : ' (automatic)'} <t:${Math.floor(last.t / 1000)}:R>`);
+        }
+        return reply(lines.join('\n'));
+    } catch (err) {
+        console.error('[COMMAND] profile failed:', err?.message || err);
+        return reply('Something went wrong while looking that up. Check the console for details.').catch(() => {});
+    }
+}
+
+async function handlePromotionHistory(interaction) {
+    if (!canViewProfiles(interaction)) {
+        await interaction.reply({ content: 'You do not have permission to use this command.', flags: EPHEMERAL });
+        return;
+    }
+    await interaction.deferReply({ flags: EPHEMERAL });
+    const reply = (msg) => interaction.editReply({ content: msg, allowedMentions: { parse: [] } });
+
+    try {
+        const user = await findRobloxUser(interaction.options.getString('username', true).trim());
+        if (!user) return reply('Could not find that Roblox user.');
+
+        const limit = interaction.options.getInteger('count') || 10;
+        const entries = data.history.filter((h) => h.userId === user.userId).slice(-limit).reverse();
+        const note = !USE_UPSTASH && !process.env.DATA_DIR ? '\n(Saved history is lost whenever the bot restarts on this host.)' : '';
+
+        if (entries.length === 0) {
+            return reply(`No saved changes for **${user.name}**. History only covers changes made with the bot's commands since saving was set up.${note}`);
+        }
+
+        const lines = entries.map((h) => {
+            const [icon, label] = HISTORY_LABELS[h.type] || ['•', h.type];
+            return `<t:${Math.floor(h.t / 1000)}:d> ${icon} ${label}${h.group !== 'main' ? ` (${h.group})` : ''}: ${h.from} → ${h.to}${h.by ? ` by <@${h.by}>` : ' (automatic)'}`;
+        });
+        let text = `**History for ${user.name}** (last ${entries.length})\n${lines.join('\n')}`;
+        if (text.length > 1800) text = text.slice(0, 1800) + '\n...';
+        return reply(text + note);
+    } catch (err) {
+        console.error('[COMMAND] promotionhistory failed:', err?.message || err);
+        return reply('Something went wrong while looking that up. Check the console for details.').catch(() => {});
     }
 }
 
@@ -1026,8 +1626,8 @@ async function readThreadMessages(thread, sinceMs) {
 
 async function handleStaffSummary(interaction) {
     const tier = getTier(interaction);
-    if (interaction.guildId !== DISCORD_GUILD_ID || !tier || tier.key !== 'chief') {
-        await interaction.reply({ content: 'Only Chief Rank can use this command.', flags: EPHEMERAL });
+    if (interaction.guildId !== DISCORD_GUILD_ID || !tier || !['cop', 'chief'].includes(tier.key)) {
+        await interaction.reply({ content: 'Only Chief Rank and the Chief of Police can use this command.', flags: EPHEMERAL });
         return;
     }
     if (!STAFF_LOG_THREAD_ID) {
@@ -1038,9 +1638,9 @@ async function handleStaffSummary(interaction) {
     await interaction.deferReply();
     const days = interaction.options.getInteger('days') || 7;
     const since = Date.now() - days * 24 * 60 * 60 * 1000;
-    const stats = new Map(); // discordId -> { promotions, demotions, suspensions }
+    const stats = new Map(); // discordId -> counts
     const bump = (id, field) => {
-        const row = stats.get(id) || { promotions: 0, demotions: 0, suspensions: 0 };
+        const row = stats.get(id) || { promotions: 0, demotions: 0, suspensions: 0, divPromotions: 0, divDemotions: 0 };
         row[field] += 1;
         stats.set(id, row);
     };
@@ -1070,20 +1670,42 @@ async function handleStaffSummary(interaction) {
             suspensionNote = '\n(Suspensions are not included: SUSPEND_THREAD_ID is not a thread.)';
         }
 
+        // Divisional promotions and demotions come from the divisional log thread
+        try {
+            const divThread = await getStaffLogThread(DIV_LOG_THREAD_ID);
+            if (divThread) {
+                for (const msg of await readThreadMessages(divThread, since)) {
+                    if (msg.author.id !== discordClient.user.id) continue;
+                    const by = msg.content.match(/By <@(\d+)>/);
+                    if (!by) continue;
+                    if (msg.content.startsWith('🟢 **Promotion** (')) bump(by[1], 'divPromotions');
+                    else if (msg.content.startsWith('🔴 **Demotion** (')) bump(by[1], 'divDemotions');
+                }
+            } else {
+                suspensionNote += '\n(Divisional numbers are not included: I could not open the divisional log thread.)';
+            }
+        } catch (err) {
+            console.warn('[COMMAND] staffsummary could not read the divisional log thread:', err?.message || err);
+            suspensionNote += '\n(Divisional numbers are not included: I could not read the divisional log thread.)';
+        }
+
         if (stats.size === 0) return interaction.editReply({ content: `No logged staff actions in the last ${days} day(s).${suspensionNote}`, allowedMentions: { parse: [] } });
 
         const rows = [...stats.entries()]
-            .map(([id, r]) => ({ id, ...r, total: r.promotions + r.demotions + r.suspensions }))
+            .map(([id, r]) => ({ id, ...r, total: r.promotions + r.demotions + r.suspensions + r.divPromotions + r.divDemotions }))
             .sort((a, b) => b.total - a.total);
         const sum = (field) => rows.reduce((n, r) => n + r[field], 0);
         const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
         const lines = rows.slice(0, 25).map(
-            (r) => `<@${r.id}>: ${plural(r.promotions, 'promotion')}, ${plural(r.demotions, 'demotion')}, ${plural(r.suspensions, 'suspension')} (${r.total} total)`
+            (r) =>
+                `<@${r.id}>: ${plural(r.promotions, 'promotion')}, ${plural(r.demotions, 'demotion')}, ${plural(r.suspensions, 'suspension')}` +
+                ` | divisional: ${plural(r.divPromotions, 'promotion')}, ${plural(r.divDemotions, 'demotion')} (${r.total} total)`
         );
         const content =
             `**Staff summary: last ${days} day(s)**\n${lines.join('\n')}\n\n` +
             `**Totals:** ${plural(sum('promotions'), 'promotion')}, ${plural(sum('demotions'), 'demotion')}, ${plural(sum('suspensions'), 'suspension')}` +
+            ` | divisional: ${plural(sum('divPromotions'), 'promotion')}, ${plural(sum('divDemotions'), 'demotion')}` +
             (rows.length > 25 ? `\n(Showing the top 25 of ${rows.length} staff.)` : '') +
             suspensionNote;
         return interaction.editReply({ content, allowedMentions: { parse: [] } });
@@ -1158,6 +1780,25 @@ async function startDiscordBot() {
             .addStringOption((o) =>
                 o.setName('reason').setDescription('Why they are being suspended').setRequired(true).setMaxLength(900)
             )
+            .addStringOption((o) =>
+                o.setName('duration').setDescription('Optional length, e.g. 12h, 3d, 2w. Leave empty for until further notice').setMaxLength(20)
+            ),
+        new SlashCommandBuilder()
+            .setName('unsuspend')
+            .setDescription('Lift a suspension and put the person back at their old rank')
+            .addStringOption(usernameOption)
+            .addIntegerOption((o) =>
+                o.setName('rank').setDescription('Rank to give (only needed if I have no saved old rank)').setAutocomplete(true)
+            ),
+        new SlashCommandBuilder()
+            .setName('profile')
+            .setDescription('Ranks in the main group and all units, plus any suspension (changes nothing)')
+            .addStringOption(usernameOption),
+        new SlashCommandBuilder()
+            .setName('promotionhistory')
+            .setDescription('Recent rank changes made with the bot for one person (changes nothing)')
+            .addStringOption(usernameOption)
+            .addIntegerOption((o) => o.setName('count').setDescription('How many entries (default 10)').setMinValue(1).setMaxValue(15))
     ].map((c) => c.toJSON());
 
     // Divisional commands live in the divisional server only
@@ -1181,7 +1822,16 @@ async function startDiscordBot() {
             .addStringOption(usernameOption)
             .addIntegerOption((o) =>
                 o.setName('rank').setDescription('Unit rank to set').setRequired(true).setAutocomplete(true)
-            )
+            ),
+        new SlashCommandBuilder()
+            .setName('profile')
+            .setDescription('Ranks in the main group and all units, plus any suspension (changes nothing)')
+            .addStringOption(usernameOption),
+        new SlashCommandBuilder()
+            .setName('promotionhistory')
+            .setDescription('Recent rank changes made with the bot for one person (changes nothing)')
+            .addStringOption(usernameOption)
+            .addIntegerOption((o) => o.setName('count').setDescription('How many entries (default 10)').setMinValue(1).setMaxValue(15))
     ].map((c) => c.toJSON());
 
     const client = new Client({ intents: [GatewayIntentBits.Guilds] });
@@ -1191,7 +1841,7 @@ async function startDiscordBot() {
         try {
             const guild = await c.guilds.fetch(DISCORD_GUILD_ID);
             await guild.commands.set(commands);
-            console.log(`[DISCORD] Logged in as ${c.user.tag}. Commands registered: /promote /demote /setrank /suspend /rankinfo /staffsummary`);
+            console.log(`[DISCORD] Logged in as ${c.user.tag}. Commands registered: /promote /demote /setrank /suspend /unsuspend /rankinfo /profile /promotionhistory /staffsummary`);
         } catch (err) {
             console.error('[DISCORD] Could not register commands:', err?.message || err);
         }
@@ -1200,11 +1850,16 @@ async function startDiscordBot() {
         try {
             const divGuild = await c.guilds.fetch(DIV_GUILD_ID);
             await divGuild.commands.set(divCommands);
-            console.log('[DISCORD] Divisional commands registered: /divpromotion /divdemotion /divsetrank');
+            console.log('[DISCORD] Divisional commands registered: /divpromotion /divdemotion /divsetrank /profile /promotionhistory');
         } catch (err) {
             console.warn('[DISCORD] Could not register the divisional commands (is the bot in the divisional server?):', err?.message || err);
         }
         await logDivisionSetup();
+
+        // Timed suspensions: check every minute (and right now, in case some ended while the bot was off)
+        const suspensionTimer = setInterval(checkExpiredSuspensions, 60 * 1000);
+        suspensionTimer.unref?.();
+        checkExpiredSuspensions();
     });
 
     // If the bot is invited to the divisional server after it has started, register the commands right away
@@ -1221,7 +1876,7 @@ async function startDiscordBot() {
     client.on(Events.InteractionCreate, async (interaction) => {
         try {
             if (interaction.isAutocomplete()) {
-                if (interaction.commandName === 'setrank') await handleRankAutocomplete(interaction);
+                if (['setrank', 'unsuspend'].includes(interaction.commandName)) await handleRankAutocomplete(interaction);
                 else if (['divpromotion', 'divdemotion', 'divsetrank'].includes(interaction.commandName)) await handleDivAutocomplete(interaction);
                 return;
             }
@@ -1230,7 +1885,11 @@ async function startDiscordBot() {
                 await handleRankInfo(interaction);
             } else if (interaction.commandName === 'staffsummary') {
                 await handleStaffSummary(interaction);
-            } else if (['promote', 'demote', 'setrank', 'suspend'].includes(interaction.commandName)) {
+            } else if (interaction.commandName === 'profile') {
+                await handleProfile(interaction);
+            } else if (interaction.commandName === 'promotionhistory') {
+                await handlePromotionHistory(interaction);
+            } else if (['promote', 'demote', 'setrank', 'suspend', 'unsuspend'].includes(interaction.commandName)) {
                 await handleRankCommand(interaction, interaction.commandName);
             } else if (interaction.commandName === 'divpromotion') {
                 await handleDivCommand(interaction, 'promote');
@@ -1400,7 +2059,8 @@ const divRolesCache = new Map(); // groupId -> { at, roles }
 async function getRolesFor(groupId) {
     const cached = divRolesCache.get(groupId);
     if (cached && Date.now() - cached.at < 5 * 60 * 1000) return cached.roles;
-    const roles = await withRetry(() => noblox.getRoles(groupId), `getRoles ${groupId}`);
+    const raw = await withRetry(() => noblox.getRoles(groupId), `getRoles ${groupId}`);
+    const roles = raw.filter((r) => !isSeparatorRole(r));
     divRolesCache.set(groupId, { at: Date.now(), roles });
     return roles;
 }
@@ -1453,7 +2113,7 @@ async function handleDivCommand(interaction, command) {
     }
 
     await interaction.deferReply();
-    const reply = (msg) => interaction.editReply({ content: msg, allowedMentions: { parse: [] } });
+    const reply = (msg) => interaction.editReply({ content: msg, components: [], allowedMentions: { parse: [] } });
     const typedName = interaction.options.getString('username', true).trim();
     const wantedRank = command === 'setrank' ? interaction.options.getInteger('rank', true) : null;
 
@@ -1563,6 +2223,18 @@ async function handleDivCommand(interaction, command) {
                 }
             }
 
+            // ---- 5b. /divsetrank asks "are you sure?" first ----
+            if (command === 'setrank') {
+                const confirmed = await askConfirm(
+                    interaction,
+                    `Set **${name}** in **${div.short}** from **${unitNameOf(currentRank)}** to **${unitNameOf(toRank)}**?` +
+                    `${plan.rank !== null ? `\nMain group: ${mainNameOf(mainRank)} → **${mainNameOf(plan.rank)}**` : ''}`
+                );
+                if (!confirmed) return;
+                const rankNow = await withRetry(() => noblox.getRankInGroup(div.groupId, userId), `getRankInGroup ${div.short} ${userId}`);
+                if (rankNow !== currentRank) return reply(`**${name}**'s rank changed while you were confirming. Nothing was changed. Run the command again.`);
+            }
+
             // ---- 6. Change the unit rank ----
             try {
                 await withRetry(() => noblox.setRank(div.groupId, userId, toRank), `setRank ${div.short} ${userId}`);
@@ -1588,8 +2260,21 @@ async function handleDivCommand(interaction, command) {
             }
 
             recordAction(interaction.user.id);
-            targetLastChanged.set(userId, Date.now());
+            markTargetChanged(userId);
             recentlyRanked.set(userId, Date.now());
+
+            addHistory({
+                userId, name, group: div.short, type,
+                from: unitNameOf(currentRank), to: unitNameOf(toRank), fromRank: currentRank, toRank,
+                by: interaction.user.id, cmd: commandName
+            });
+            if (plan.rank !== null && !mainFailed) {
+                addHistory({
+                    userId, name, group: 'main', type: plan.rank > mainRank ? 'promotion' : 'demotion',
+                    from: mainNameOf(mainRank), to: mainNameOf(plan.rank), fromRank: mainRank, toRank: plan.rank,
+                    by: interaction.user.id, cmd: commandName
+                });
+            }
 
             // ---- 8. Log it ----
             console.log(
@@ -1687,7 +2372,30 @@ async function start() {
         const botUsername = currentUser.UserName || currentUser.name;
 
         console.log(`[SYSTEM] Logged in as ${botUsername} (${botUserId})`);
-        console.log(`[SYSTEM] Auto-ranking Rank ${BASE_RANK_ID} to Rank ${TARGET_RANK_ID} every ${CHECK_INTERVAL_MS}ms`);
+        // Read the group's roles once now: finds Member, Police Recruit and Suspended, ignores separators
+        try {
+            await getGroupRoles(true);
+        } catch (err) {
+            console.warn('[WARN] Could not read the group roles at startup, will retry:', err?.message || err);
+        }
+        console.log(
+            `[SYSTEM] Auto-ranking ${roleNames[BASE_RANK_ID] || 'Member'} -> ` +
+            `${TARGET_RANK_ID !== null ? roleNames[TARGET_RANK_ID] : '(target role not found, paused)'} every ${CHECK_INTERVAL_MS}ms`
+        );
+
+        // Saved data (suspensions, history, cooldowns, the ranked list)
+        await loadData();
+        for (const [id, ts] of Object.entries(data.cooldowns || {})) {
+            if (Date.now() - ts < TARGET_COOLDOWN_MS) targetLastChanged.set(Number(id), ts);
+        }
+        if (dataReady && Object.keys(data.ranked || {}).length > 0) {
+            Object.assign(rankedBefore, data.ranked);
+            if (USE_UPSTASH) {
+                baselineDone = true; // the ranked list survived the restart, so no baseline is needed
+                console.log('[SYSTEM] Restored the ranked list from saved data. New Rank 1 members from while the bot was off will be ranked.');
+            }
+        }
+        data.ranked = rankedBefore;
 
         // Every start means the bot was asleep, restarted or just deployed. Say so (no ping).
         await sendDiscord('The REPD ranker is online. Changes made while it was asleep are not logged.');
