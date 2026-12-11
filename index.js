@@ -2194,6 +2194,7 @@ const INFO_TEXT = [
     '`/divpromotion` up one unit rank',
     '`/divdemotion` down one unit rank',
     '`/divsetrank` set a specific unit rank',
+    '`/divaccept` accept a unit join request and give the first rank',
     '',
     '**Both servers**',
     '`/bulkpromote` promote up to 10 people one rank each',
@@ -2371,6 +2372,15 @@ async function startDiscordBot() {
             .addIntegerOption((o) => o.setName('count').setDescription('How many entries (default 10)').setMinValue(1).setMaxValue(15))
     ].map(toCommandJSON);
 
+    divCommands.push(toCommandJSON(
+        new SlashCommandBuilder()
+            .setName('divaccept')
+            .setDescription('Accept someone\'s request to join a unit group')
+            .addStringOption(unitOption)
+            .addUserOption(memberOption)
+            .addStringOption((o) => o.setName('username').setDescription('Pick someone waiting to join, or type a username').setAutocomplete(true))
+    ));
+
     // These three are also offered in OPERATIONS
     divCommands.push(...commands.filter((c) => ['bulkpromote', 'suspend', 'unsuspend'].includes(c.name)));
 
@@ -2390,7 +2400,7 @@ async function startDiscordBot() {
         try {
             const divGuild = await c.guilds.fetch(DIV_GUILD_ID);
             await divGuild.commands.set(divCommands);
-            console.log('[DISCORD] Divisional commands registered: /info /bulkpromote /suspend /unsuspend /promotionrequest /pendingrequests /divpromotion /divdemotion /divsetrank /profile /promotionhistory');
+            console.log('[DISCORD] Divisional commands registered: /info /bulkpromote /suspend /unsuspend /promotionrequest /pendingrequests /divpromotion /divdemotion /divsetrank /divaccept /profile /promotionhistory');
         } catch (err) {
             console.warn('[DISCORD] Could not register the divisional commands (is the bot in the divisional server?):', err?.message || err);
         }
@@ -2427,7 +2437,7 @@ async function startDiscordBot() {
             if (interaction.isAutocomplete()) {
                 if (interaction.commandName === 'promotionrequest') return await handleRequestAutocomplete(interaction);
                 if (['setrank', 'unsuspend'].includes(interaction.commandName)) await handleRankAutocomplete(interaction);
-                else if (['divpromotion', 'divdemotion', 'divsetrank'].includes(interaction.commandName)) await handleDivAutocomplete(interaction);
+                else if (['divpromotion', 'divdemotion', 'divsetrank', 'divaccept'].includes(interaction.commandName)) await handleDivAutocomplete(interaction);
                 return;
             }
             if (!interaction.isChatInputCommand()) return;
@@ -2455,6 +2465,8 @@ async function startDiscordBot() {
                 await handleDivCommand(interaction, 'demote');
             } else if (interaction.commandName === 'divsetrank') {
                 await handleDivCommand(interaction, 'setrank');
+            } else if (interaction.commandName === 'divaccept') {
+                await handleDivAccept(interaction);
             }
         } catch (err) {
             console.error('[DISCORD] Interaction error:', err?.message || err);
@@ -3006,6 +3018,128 @@ async function handleDivCommand(interaction, command) {
     }
 }
 
+// /divaccept: accepts a pending join request for a unit group, then gives that unit's first rank.
+// Anyone with HR access or higher in the unit can use it.
+async function handleDivAccept(interaction) {
+    if (interaction.guildId !== DIV_GUILD_ID) {
+        await interaction.reply({ content: 'You do not have permission to use this command.', flags: EPHEMERAL });
+        return;
+    }
+    const div = resolveDivision(interaction.options.getString('unit', true));
+    const access = div ? divAccessFor(interaction.member, div) : null;
+    if (!div || !access) {
+        await interaction.reply({ content: 'You do not have access to that unit.', flags: EPHEMERAL });
+        if (div) {
+            await flagMisuse(interaction, { label: 'no access to this unit' }, 'over_limit', `Tried /divaccept for ${div.short}`, DIV_ALERT_CONTEXT);
+        }
+        return;
+    }
+    if (isRateLimited(interaction.user.id)) {
+        await flagMisuse(interaction, access, 'rate_limit', 'Last command: /divaccept', DIV_ALERT_CONTEXT);
+        await interaction.reply({
+            content: `Slow down: you can make at most ${MAX_ACTIONS} rank changes every ${RATE_WINDOW_MS / 60000} minutes.`,
+            flags: EPHEMERAL
+        });
+        return;
+    }
+
+    await interaction.deferReply();
+    const reply = (msg) => interaction.editReply({ content: msg, components: [], allowedMentions: { parse: [] } });
+
+    try {
+        const target = await getTargetName(interaction);
+        if (target.error) return reply(target.error);
+
+        let userId = null;
+        try {
+            userId = Number(await withRetry(() => noblox.getIdFromUsername(target.name), `getIdFromUsername ${target.name}`));
+        } catch {
+            userId = null;
+        }
+        if (!userId) return reply(`Could not find a Roblox user named **${target.name}**.`);
+
+        if (processingSet.has(userId)) return reply('That user is being processed right now. Try again in a few seconds.');
+        processingSet.add(userId); // also stops the auto-rank from touching them at the same time
+
+        try {
+            const name = await withRetry(() => noblox.getUsernameFromId(userId), `getUsernameFromId ${userId}`).catch(() => target.name);
+            if (data.suspensions[userId]) return reply(`**${name}** is suspended, so I did not accept them.`);
+
+            const currentRank = await withRetry(() => noblox.getRankInGroup(div.groupId, userId), `getRankInGroup ${div.short} ${userId}`);
+            if (currentRank !== 0) return reply(`**${name}** is already in the ${div.name} group.`);
+            const request = await withRetry(() => noblox.getJoinRequest(div.groupId, userId), `getJoinRequest ${div.short} ${userId}`);
+            if (!request) return reply(`**${name}** has no pending join request for ${div.short}. Ask them to request to join the group first.`);
+
+            try {
+                await withRetry(() => noblox.handleJoinRequest(div.groupId, userId, true), `acceptJoin ${div.short} ${userId}`);
+            } catch (err) {
+                console.error(`[COMMAND] ${div.short} accept failed for ${name} (${userId}):`, err?.message || err);
+                return reply(`Roblox refused. Check that I have permission to accept join requests in the ${div.short} group.`);
+            }
+            recordAction(interaction.user.id);
+            divJoinCache.delete(div.groupId); // so they drop out of the suggestions
+
+            // Give the unit's first rank straight away
+            let rankLine;
+            let joinedAs = DIV_BASE_ROLE_NAME;
+            try {
+                const roles = await getRolesFor(div.groupId);
+                const role = roles.find((r) => r.name.trim().toLowerCase() === DIV_JOIN_ROLES[div.key].toLowerCase());
+                if (!role) throw new Error(`no role named "${DIV_JOIN_ROLES[div.key]}"`);
+                await withRetry(() => noblox.setRank(div.groupId, userId, role), `setRank ${div.short} ${userId}`);
+                joinedAs = role.name;
+                rankLine = `Rank given: **${role.name}**`;
+                recentlyRanked.set(userId, Date.now());
+                queueRankLog(`[${div.short}] ${name}`, DIV_BASE_ROLE_NAME, role.name, 'promotion');
+                addHistory({
+                    userId, name, group: div.short, type: 'promotion', from: DIV_BASE_ROLE_NAME, to: role.name,
+                    toRank: role.rank, by: interaction.user.id, cmd: 'divaccept'
+                });
+            } catch (err) {
+                console.error(`[COMMAND] ${div.short} first rank failed for ${name} (${userId}):`, err?.message || err);
+                rankLine = `⚠️ Accepted, but I could not give **${DIV_JOIN_ROLES[div.key]}**. Check their rank and set it with /divsetrank if needed.`;
+            }
+
+            console.log(`[COMMAND] ${interaction.user.tag} (${interaction.user.id}, ${access.label}) accepted ${name} (${userId}) into ${div.short} as ${joinedAs}`);
+            try {
+                const thread = await getStaffLogThread(DIV_LOG_THREAD_ID);
+                if (thread) {
+                    await thread.send({
+                        content:
+                            `📥 **Accepted** (${div.short}): **${name}** (Roblox ID ${userId})\n${rankLine}\n` +
+                            `By <@${interaction.user.id}> (${access.label}) using /divaccept • <t:${Math.floor(Date.now() / 1000)}:f>`,
+                        allowedMentions: { parse: [] }
+                    });
+                }
+            } catch (err) {
+                console.error('[DIV LOG] Could not post:', err?.message || err);
+            }
+            return reply(`✅ Accepted **${name}** into **${div.short}**.\n${rankLine}`);
+        } finally {
+            processingSet.delete(userId);
+        }
+    } catch (err) {
+        console.error('[COMMAND] divaccept failed:', err?.errors || err?.message || err);
+        await reply('Something went wrong. Check whether they were accepted before trying again.').catch(() => {});
+    }
+}
+
+// Pending join requests per unit (newest 100), kept for 30 seconds so typing doesn't hammer Roblox
+const divJoinCache = new Map(); // groupId -> { at, list: Promise }
+function getPendingJoins(div) {
+    const cached = divJoinCache.get(div.groupId);
+    if (cached && Date.now() - cached.at < 30 * 1000) return cached.list;
+    const list = noblox.getJoinRequests(div.groupId, 'Desc', 100)
+        .then((page) => (page?.data || []).map((r) => r.requester).filter((u) => u?.username))
+        .catch((err) => {
+            divJoinCache.delete(div.groupId);
+            console.warn(`[DIV] Could not list ${div.short} join requests:`, err?.message || err);
+            return [];
+        });
+    divJoinCache.set(div.groupId, { at: Date.now(), list });
+    return list;
+}
+
 // Shows only the units the person has the unit role for, and only the ranks they may set
 async function handleDivAutocomplete(interaction) {
     if (interaction.guildId !== DIV_GUILD_ID) return interaction.respond([]);
@@ -3017,6 +3151,27 @@ async function handleDivAutocomplete(interaction) {
             .filter((d) => divAccessFor(interaction.member, d))
             .filter((d) => `${d.name} ${d.short}`.toLowerCase().includes(typed))
             .map((d) => ({ name: `${d.name} (${d.short})`, value: d.key }));
+        return interaction.respond(choices);
+    }
+
+    // /divaccept: suggest the people waiting to join the chosen unit
+    if (focused.name === 'username') {
+        const div = resolveDivision(interaction.options.getString('unit'));
+        if (!div || !divAccessFor(interaction.member, div)) return interaction.respond([]);
+        // Discord only waits 3 seconds for suggestions, so give up early and let the next keypress use the cache
+        let timer;
+        const waiting = await Promise.race([
+            getPendingJoins(div),
+            new Promise((resolve) => { timer = setTimeout(resolve, 2000, []); })
+        ]);
+        clearTimeout(timer);
+        const choices = waiting
+            .filter((u) => `${u.username} ${u.displayName}`.toLowerCase().includes(typed))
+            .slice(0, 25)
+            .map((u) => ({
+                name: (u.displayName && u.displayName !== u.username ? `${u.username} (${u.displayName})` : u.username).slice(0, 100),
+                value: u.username
+            }));
         return interaction.respond(choices);
     }
 
