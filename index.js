@@ -162,7 +162,7 @@ const DATA_KEY = 'repd-ranker-data';
 const MAX_HISTORY = 3000;
 
 function emptyData() {
-    return { suspensions: {}, cooldowns: {}, history: [], ranked: {}, requests: {} };
+    return { suspensions: {}, cooldowns: {}, history: [], ranked: {}, requests: {}, divAuto: {}, divReport: {} };
 }
 
 let data = emptyData();
@@ -196,7 +196,9 @@ function mergeData(saved, local) {
         cooldowns: { ...saved.cooldowns, ...local.cooldowns },
         history: [...saved.history, ...local.history].sort((a, b) => a.t - b.t).slice(-MAX_HISTORY),
         ranked: { ...saved.ranked, ...local.ranked },
-        requests: { ...saved.requests, ...local.requests }
+        requests: { ...saved.requests, ...local.requests },
+        divAuto: { ...saved.divAuto, ...local.divAuto },
+        divReport: { ...saved.divReport, ...local.divReport }
     };
 }
 
@@ -1073,6 +1075,15 @@ async function askConfirm(interaction, text) {
 
 const CONFIRM_COMMANDS = ['setrank', 'suspend', 'unsuspend']; // commands that ask "are you sure?" first
 
+// For /suspend, /unsuspend and /bulkpromote, which work in both servers: the main server uses PERMISSION_TIERS,
+// OPERATIONS uses the same roles as request approvals. RoWifi and misuse alerts follow the server being used.
+function staffContext(interaction) {
+    if (interaction.guildId === DIV_GUILD_ID) {
+        return { tier: getApproverTier(interaction), token: DIV_ROWIFI_TOKEN, alerts: DIV_ALERT_CONTEXT };
+    }
+    return { tier: interaction.guildId === DISCORD_GUILD_ID ? getTier(interaction) : null, token: ROWIFI_TOKEN, alerts: null };
+}
+
 // Adds a note to the thread where a suspension was recorded (if it can still be found)
 async function postRecordNote(rec, text) {
     try {
@@ -1086,13 +1097,14 @@ async function postRecordNote(rec, text) {
 
 async function handleRankCommand(interaction, command) {
     // ---- 1. Who is asking? ----
-    const tier = getTier(interaction);
-    if (interaction.guildId !== DISCORD_GUILD_ID || !tier) {
+    const { tier, token, alerts } = staffContext(interaction);
+    const allowedHere = interaction.guildId === DISCORD_GUILD_ID || command === 'suspend' || command === 'unsuspend';
+    if (!allowedHere || !tier) {
         await interaction.reply({ content: 'You do not have permission to use this command.', flags: EPHEMERAL });
         return;
     }
     if (isRateLimited(interaction.user.id)) {
-        await flagMisuse(interaction, tier, 'rate_limit', `Last command: /${command}`);
+        await flagMisuse(interaction, tier, 'rate_limit', `Last command: /${command}`, alerts);
         await interaction.reply({
             content: `Slow down: you can make at most ${MAX_ACTIONS} rank changes every ${RATE_WINDOW_MS / 60000} minutes.`,
             flags: EPHEMERAL
@@ -1124,7 +1136,7 @@ async function handleRankCommand(interaction, command) {
         return reply(`Please give a proper reason (at least ${MIN_REASON_LENGTH} characters). Nobody was suspended.`);
     }
     if (wantedRank !== null && !isSettableRank(tier, wantedRank)) {
-        await flagMisuse(interaction, tier, 'over_limit', `Tried /${command} to rank ${wantedRank}`);
+        await flagMisuse(interaction, tier, 'over_limit', `Tried /${command} to rank ${wantedRank}`, alerts);
         return reply(`Your **${tier.label}** role is not allowed to set rank ${wantedRank}.`);
     }
 
@@ -1139,10 +1151,10 @@ async function handleRankCommand(interaction, command) {
         if (!userId) return reply(`Could not find a Roblox user named **${typedName}**.`);
 
         // Nobody may change their own rank. Needs RoWifi to know which Roblox account is theirs.
-        if (ROWIFI_TOKEN) {
+        if (token) {
             let ownRobloxId;
             try {
-                ownRobloxId = await getLinkedRobloxId(interaction.user.id);
+                ownRobloxId = await getLinkedRobloxId(interaction.user.id, interaction.guildId, token);
             } catch (err) {
                 console.error('[ROWIFI] Lookup failed:', err?.message || err);
                 return reply('I could not check your linked Roblox account with RoWifi right now, so **nothing was changed**. Try again in a minute.');
@@ -1151,7 +1163,7 @@ async function handleRankCommand(interaction, command) {
                 return reply('Your Discord account is not linked to Roblox with RoWifi, so I can not allow rank changes. Verify with RoWifi first. Nothing was changed.');
             }
             if (ownRobloxId === userId) {
-                await flagMisuse(interaction, tier, 'self_rank', `Command: /${command} on their own account (${typedName})`);
+                await flagMisuse(interaction, tier, 'self_rank', `Command: /${command} on their own account (${typedName})`, alerts);
                 return reply("You can't change your own rank.");
             }
         }
@@ -1204,7 +1216,7 @@ async function handleRankCommand(interaction, command) {
                     ? isLadderRank(tier, currentRank)
                     : isSettableRank(tier, currentRank);
                 if (!canTouchCurrent) {
-                    await flagMisuse(interaction, tier, 'over_limit', `Tried /${command} on ${name} (rank ${currentRank})`);
+                    await flagMisuse(interaction, tier, 'over_limit', `Tried /${command} on ${name} (rank ${currentRank})`, alerts);
                     return reply(
                         `**${name}** is ${nameOf(currentRank)} (rank ${currentRank}). Your **${tier.label}** role is not allowed to change members at that rank.`
                     );
@@ -1881,13 +1893,13 @@ async function runPromotion(interaction, tier, plan, cmd) {
 }
 
 async function handleBulkPromote(interaction) {
-    const tier = getTier(interaction);
-    if (interaction.guildId !== DISCORD_GUILD_ID || !tier) {
+    const { tier, token, alerts } = staffContext(interaction);
+    if (!tier) {
         await interaction.reply({ content: 'You do not have permission to use this command.', flags: EPHEMERAL });
         return;
     }
     if (isRateLimited(interaction.user.id)) {
-        await flagMisuse(interaction, tier, 'rate_limit', 'Last command: /bulkpromote');
+        await flagMisuse(interaction, tier, 'rate_limit', 'Last command: /bulkpromote', alerts);
         await interaction.reply({
             content: `Slow down: you can make at most ${MAX_ACTIONS} rank changes every ${RATE_WINDOW_MS / 60000} minutes.`,
             flags: EPHEMERAL
@@ -1912,14 +1924,14 @@ async function handleBulkPromote(interaction) {
     if (bad.length) return reply(`These are not valid Roblox usernames: ${bad.map((n) => `\`${n.replace(/`/g, '').slice(0, 30)}\``).join(', ')}. Nobody was promoted.`);
 
     try {
-        const link = await checkActorLink(interaction.user.id);
+        const link = await checkActorLink(interaction.user.id, interaction.guildId, token);
         if (link.error) return reply(`${link.error} Nobody was promoted.`);
 
         const plans = [];
         const skipped = [];
         for (const typed of names) {
             try {
-                const plan = await planPromotion(interaction, tier, link.robloxId, typed, null, 'bulkpromote');
+                const plan = await planPromotion(interaction, tier, link.robloxId, typed, null, 'bulkpromote', alerts);
                 if (plan.error) skipped.push(plan.error);
                 else if (plans.some((p) => p.userId === plan.userId)) continue;
                 else plans.push(plan);
@@ -2175,9 +2187,6 @@ const INFO_TEXT = [
     '`/promote` up one rank',
     '`/demote` down one rank',
     '`/setrank` set a specific rank',
-    '`/bulkpromote` promote up to 10 people one rank each',
-    '`/suspend` suspend with a reason and optional length',
-    '`/unsuspend` lift a suspension and restore their rank',
     '`/rankinfo` check their rank and what you can do',
     '`/staffsummary` rank changes per staff member (Chief Rank and CoP only)',
     '',
@@ -2187,13 +2196,16 @@ const INFO_TEXT = [
     '`/divsetrank` set a specific unit rank',
     '',
     '**Both servers**',
+    '`/bulkpromote` promote up to 10 people one rank each',
+    '`/suspend` suspend with a reason and optional length',
+    '`/unsuspend` lift a suspension and restore their rank',
     '`/promotionrequest` ask for a main group promotion',
     '`/pendingrequests` list open requests',
     '`/profile` ranks, suspension and last promotion',
     '`/promotionhistory` their recent rank changes',
     '`/info` this guide',
     '',
-    '-# Requests are approved or denied in Operations by Police Headquarters, Chief Ranks, Ownership or the Chief of Police. Approving promotes them automatically.'
+    '-# In Operations, bulk promote, suspend and unsuspend need an approver role. Requests are approved or denied there by Police Headquarters, Chief Ranks, Ownership or the Chief of Police. Approving promotes them automatically.'
 ].join('\n');
 
 async function handleInfo(interaction) {
@@ -2202,8 +2214,8 @@ async function handleInfo(interaction) {
 
 // Suggests the ranks the person is allowed to set while they type in /setrank
 async function handleRankAutocomplete(interaction) {
-    const tier = getTier(interaction);
-    if (!tier || interaction.guildId !== DISCORD_GUILD_ID) return interaction.respond([]);
+    const { tier } = staffContext(interaction);
+    if (!tier) return interaction.respond([]);
 
     const typed = String(interaction.options.getFocused() || '').toLowerCase();
     const choices = rolesCache.roles
@@ -2359,6 +2371,9 @@ async function startDiscordBot() {
             .addIntegerOption((o) => o.setName('count').setDescription('How many entries (default 10)').setMinValue(1).setMaxValue(15))
     ].map(toCommandJSON);
 
+    // These three are also offered in OPERATIONS
+    divCommands.push(...commands.filter((c) => ['bulkpromote', 'suspend', 'unsuspend'].includes(c.name)));
+
     const client = new Client({ intents: [GatewayIntentBits.Guilds] });
     discordClient = client;
 
@@ -2375,7 +2390,7 @@ async function startDiscordBot() {
         try {
             const divGuild = await c.guilds.fetch(DIV_GUILD_ID);
             await divGuild.commands.set(divCommands);
-            console.log('[DISCORD] Divisional commands registered: /info /promotionrequest /pendingrequests /divpromotion /divdemotion /divsetrank /profile /promotionhistory');
+            console.log('[DISCORD] Divisional commands registered: /info /bulkpromote /suspend /unsuspend /promotionrequest /pendingrequests /divpromotion /divdemotion /divsetrank /profile /promotionhistory');
         } catch (err) {
             console.warn('[DISCORD] Could not register the divisional commands (is the bot in the divisional server?):', err?.message || err);
         }
@@ -2452,6 +2467,150 @@ async function startDiscordBot() {
         await client.login(DISCORD_BOT_TOKEN);
     } catch (err) {
         console.error('[DISCORD] Login failed:', err?.message || err);
+    }
+}
+
+// ==================================================
+// UNIT AUTO-RANK: people who join a unit group (role "Member") are given that unit's first rank.
+// The first time it sees a group, it leaves everyone who is ALREADY "Member" alone and only ranks later joiners.
+// Set DIV_AUTO_RANK=false to switch it off.
+// ==================================================
+const DIV_BASE_ROLE_NAME = 'Member';
+const DIV_JOIN_ROLES = { edu: 'Pending Instructor', spu: 'Safety Authorized', swat: 'SWAT Trainee', tcu: 'Traffic Officer' };
+const DIV_AUTO_EVERY_MS = 10 * 1000; // one unit per tick, so each unit is checked about every 40 seconds
+const divAutoProblems = new Map(); // unit key -> last warning, so the log isn't flooded
+let divAutoNext = 0;
+let divAutoBusy = false;
+
+function divAutoWarn(div, text) {
+    if (divAutoProblems.get(div.key) === text) return;
+    divAutoProblems.set(div.key, text);
+    console.warn(`[DIV AUTO] ${div.short}: ${text}`);
+}
+
+async function autoRankUnit(div) {
+    const roles = await getRolesFor(div.groupId);
+    const byName = (name) => roles.find((r) => r.name.trim().toLowerCase() === name.toLowerCase());
+    const base = byName(DIV_BASE_ROLE_NAME);
+    const target = byName(DIV_JOIN_ROLES[div.key]);
+    if (!base) return divAutoWarn(div, `no role named "${DIV_BASE_ROLE_NAME}". Roles: ${roles.map((r) => `${r.name} (${r.rank})`).join(', ')}`);
+    if (!target) return divAutoWarn(div, `no role named "${DIV_JOIN_ROLES[div.key]}". Roles: ${roles.map((r) => `${r.name} (${r.rank})`).join(', ')}`);
+    if (target.id === base.id) return divAutoWarn(div, `"${target.name}" and "${base.name}" are the same role.`);
+    // Roblox lets two roles share a rank number, so roles are told apart by role ID, never by rank number.
+
+    const players = await withRetry(() => noblox.getPlayers(div.groupId, base.id), `getPlayers ${div.short}`);
+    const waiting = new Map();
+    for (const player of players || []) {
+        const id = getUserId(player);
+        if (id && id !== auditBotId) waiting.set(id, player.username || `User ${id}`);
+    }
+
+    let state = data.divAuto[div.groupId];
+    if (!state) {
+        data.divAuto[div.groupId] = { skip: Object.fromEntries([...waiting.keys()].map((id) => [id, 1])), done: {} };
+        saveDataSoon();
+        console.log(`[DIV AUTO] ${div.short}: watching for new joiners -> ${target.name}. Leaving ${waiting.size} existing "${base.name}" member(s) alone.`);
+        return;
+    }
+    // Forget skipped people once they are no longer "Member", so they are ranked if they rejoin later
+    for (const id of Object.keys(state.skip)) {
+        if (!waiting.has(Number(id))) delete state.skip[id];
+    }
+
+    for (const [userId, username] of waiting) {
+        if (isShuttingDown) break;
+        if (state.skip[userId] || processingSet.has(userId)) continue;
+        if (state.done[userId] && Date.now() - state.done[userId] < RANKED_TTL_MS) continue;
+        processingSet.add(userId);
+        try {
+            const roleNow = await withRetry(() => noblox.getRankNameInGroup(div.groupId, userId), `getRankNameInGroup ${div.short} ${userId}`);
+            if (String(roleNow || '').trim().toLowerCase() !== base.name.trim().toLowerCase()) continue;
+            await withRetry(() => noblox.setRank(div.groupId, userId, target), `setRank ${div.short} ${userId}`); // role object, so a shared rank number can't confuse it
+            state.done[userId] = Date.now();
+            divAutoProblems.delete(div.key);
+            queueRankLog(`[${div.short}] ${username}`, base.name, target.name, 'promotion');
+            addHistory({ userId, name: username, group: div.short, type: 'promotion', from: base.name, to: target.name, fromRank: base.rank, toRank: target.rank });
+            console.log(`[DIV AUTO] ${div.short}: ${username} (${userId}) ${base.name} -> ${target.name}`);
+        } catch (err) {
+            divAutoWarn(div, `could not rank ${username}: ${err?.message || err}. Check that I am in the group with permission to rank.`);
+        } finally {
+            processingSet.delete(userId);
+        }
+        await sleep(700); // go easy on Roblox
+    }
+}
+
+// ==================================================
+// UNIT MEMBER REPORT: all four units in ONE message, at 5:30 am and 5:30 pm UTC+5:30 (00:00 and 12:00 UTC).
+// Same style as the main report: Group name: total[+change]. Sent to the same Discord webhook as the main report.
+// Set DIV_REPORT=false to switch it off.
+// ==================================================
+const DIV_REPORT_EVERY_MS = 12 * 60 * 60 * 1000;
+const DIV_REPORT_OFFSET_MS = 0; // 00:00 and 12:00 UTC = 5:30 am and 5:30 pm in UTC+5:30
+let divReportBusy = false;
+
+function nextDivReportDelay(now = Date.now()) {
+    const next = Math.floor((now - DIV_REPORT_OFFSET_MS) / DIV_REPORT_EVERY_MS) * DIV_REPORT_EVERY_MS + DIV_REPORT_OFFSET_MS + DIV_REPORT_EVERY_MS;
+    return next - now;
+}
+
+async function sendDivReport() {
+    if (divReportBusy || isShuttingDown || !dataReady) return;
+    divReportBusy = true;
+    try {
+        const lines = [];
+        const counts = {};
+        for (const div of Object.values(DIVISIONS)) {
+            try {
+                const group = await withRetry(() => noblox.getGroup(div.groupId), `getGroup ${div.short}`);
+                const total = Number(group.memberCount);
+                if (!Number.isFinite(total)) throw new Error('member count missing');
+                const before = data.divReport[div.groupId];
+                const change = Number.isFinite(before) ? total - before : 0;
+                const sign = change < 0 ? '-' : '+';
+                const color = change < 0 ? 31 : 32;
+                lines.push(`${group.name}: \u001b[0;${color}m${total}[${sign}${Math.abs(change)}]\u001b[0m`);
+                counts[div.groupId] = total;
+            } catch (err) {
+                console.error(`[DIV REPORT] ${div.short} failed:`, err?.message || err);
+            }
+            await sleep(500);
+        }
+        if (!lines.length) return;
+        const sent = await sendDiscord('```ansi\n' + lines.join('\n') + '\n```');
+        if (sent) {
+            // Only move the baseline once the report went out
+            Object.assign(data.divReport, counts);
+            saveDataSoon();
+            console.log(`[DIV REPORT] Sent ${lines.length} unit(s).`);
+        }
+    } catch (err) {
+        console.error('[DIV REPORT] Failed:', err?.message || err);
+    } finally {
+        divReportBusy = false;
+    }
+}
+
+function scheduleDivReports() {
+    const delay = nextDivReportDelay();
+    console.log(`[DIV REPORT] Next unit report at ${new Date(Date.now() + delay).toISOString()} (in ${Math.round(delay / 60000)} minute(s)), then every 12 hours.`);
+    setTimeout(async () => {
+        await sendDivReport();
+        scheduleDivReports();
+    }, delay);
+}
+
+async function divAutoTick() {
+    if (divAutoBusy || isShuttingDown || !dataReady) return;
+    divAutoBusy = true;
+    const units = Object.values(DIVISIONS);
+    const div = units[divAutoNext++ % units.length];
+    try {
+        await autoRankUnit(div);
+    } catch (err) {
+        divAutoWarn(div, `check failed: ${err?.message || err}`);
+    } finally {
+        divAutoBusy = false;
     }
 }
 
@@ -2718,7 +2877,11 @@ async function handleDivCommand(interaction, command) {
                 withRetry(() => noblox.getRankInGroup(div.groupId, userId), `getRankInGroup ${div.short} ${userId}`),
                 withRetry(() => noblox.getUsernameFromId(userId), `getUsernameFromId ${userId}`).catch(() => typedName)
             ]);
-            const unitNameOf = (rank) => unitRoles.find((r) => r.rank === rank)?.name || `Rank ${rank}`;
+            const unitRoleOf = (rank) => {
+                const same = unitRoles.filter((r) => r.rank === rank);
+                return same.find((r) => r.name.trim().toLowerCase() !== DIV_BASE_ROLE_NAME.toLowerCase()) || same[0];
+            };
+            const unitNameOf = (rank) => unitRoleOf(rank)?.name || `Rank ${rank}`;
 
             if (userId === auditBotId) return reply("I can't change my own rank.");
             if (botRank === 0) return reply(`I am not in the ${div.name} group, so I can't change ranks there.`);
@@ -2782,7 +2945,7 @@ async function handleDivCommand(interaction, command) {
 
             // ---- 6. Change the unit rank ----
             try {
-                await withRetry(() => noblox.setRank(div.groupId, userId, toRank), `setRank ${div.short} ${userId}`);
+                await withRetry(() => noblox.setRank(div.groupId, userId, unitRoleOf(toRank) || toRank), `setRank ${div.short} ${userId}`);
             } catch (err) {
                 console.error(`[COMMAND] ${div.short} setRank failed for ${name} (${userId}):`, err?.message || err);
                 return reply('Roblox refused the rank change, so nothing was changed. Check the console for details.');
@@ -3021,6 +3184,8 @@ async function start() {
         startDiscordBot(); // runs alongside the ranker; a Discord problem never stops the ranking
         setInterval(checkAuditLog, AUDIT_INTERVAL_MS);
         setInterval(flushLogQueue, LOG_FLUSH_MS);
+        if (process.env.DIV_AUTO_RANK !== 'false') setInterval(divAutoTick, DIV_AUTO_EVERY_MS);
+        if (process.env.DIV_REPORT !== 'false') scheduleDivReports();
 
         setInterval(async () => {
             if (isPolling || isShuttingDown) return;
