@@ -34,7 +34,7 @@ const SLEEP_PING = process.env.SLEEP_PING || '<@679398959822929920>';
 
 // Render sets this automatically on web services. Used for the keep-alive ping.
 const SELF_URL = process.env.RENDER_EXTERNAL_URL;
-const KEEPALIVE_INTERVAL_MS = 10 * 60 * 1000; // Render sleeps free services after ~15 min without web traffic
+const KEEPALIVE_INTERVAL_MS = 5 * 60 * 1000; // Render sleeps free services after ~15 min without web traffic
 
 // Remembers the last reported member count so a restart doesn't reset the change figure.
 // On hosts with a temporary disk (Render free tier) this resets on redeploy, which is fine.
@@ -67,6 +67,8 @@ const recentlyRanked = new Map();
 const roleNames = {}; // rank number -> role name, used for the promotion log
 let baseRoleSetId = null;
 let isPolling = false;
+let pollStartedAt = 0; // when the current auto-rank check started (watchdog)
+const bootTime = Date.now();
 let isReporting = false;
 let isShuttingDown = false;
 
@@ -90,7 +92,7 @@ function startKeepAlive() {
         return;
     }
     setInterval(() => {
-        fetch(SELF_URL)
+        fetch(SELF_URL, { signal: AbortSignal.timeout(20000) })
             .then((r) => r.text())
             .catch((err) => console.warn('[KEEPALIVE] Ping failed:', err.message || err));
     }, KEEPALIVE_INTERVAL_MS);
@@ -582,13 +584,15 @@ function markRanked(userId) {
     saveRanked();
 }
 
-// On a host with a temporary disk (Render) ranked.json is wiped on every deploy/restart, so the
-// bot would think every existing Rank 1 member is new and try to rank all of them.
-// To prevent that, the first poll after startup records everyone who is ALREADY Rank 1 and skips
-// them. Only people who show up as Rank 1 afterwards get ranked.
-// Set BASELINE_ON_START=false to turn this off (e.g. when you use a persistent disk).
-const BASELINE_ON_START = String(process.env.BASELINE_ON_START || 'true').toLowerCase() !== 'false';
-let baselineDone = !BASELINE_ON_START;
+// How the auto-ranker starts. BASELINE_ON_START in the environment:
+//   auto  (default) normal startup: everyone at Rank 1 who is not on the saved "already ranked" list gets ranked, including
+//                   people who joined while the bot was off. Only when there is NO saved list (first run, or a host that
+//                   wipes its disk like Render) does the first check skip everyone already at Rank 1, so a lost list can't
+//                   make the bot rank dozens of people who were left at Rank 1 on purpose.
+//   false           always start like the original bot: rank everyone at Rank 1 who is not on the list.
+//   true            always skip everyone already at Rank 1 on startup.
+const BASELINE_MODE = String(process.env.BASELINE_ON_START || 'auto').toLowerCase();
+let baselineDone = BASELINE_MODE === 'false';
 
 // Returns true if it actually called the Roblox API (so the caller can pace itself)
 async function rankMember(userId, username) {
@@ -2363,6 +2367,60 @@ async function logDivisionSetup() {
 }
 
 // ==================================================
+// WATCHDOG + HEARTBEAT
+// * Every 30 minutes a [HEARTBEAT] line goes into the logs (uptime, memory, Discord ping), so a gap in the logs
+//   shows exactly when the bot stopped.
+// * If Discord stays disconnected for 5 minutes, or one auto-rank check hangs for 5 minutes, the bot restarts itself
+//   (Render starts it again straight away) instead of sitting there doing nothing.
+// A bot that is completely dead can't warn anyone. For that, use an outside monitor (UptimeRobot) on the Render URL.
+// ==================================================
+const HEARTBEAT_EVERY_MS = 30 * 60 * 1000;
+const STUCK_AFTER_MS = 5 * 60 * 1000;
+let lastHeartbeat = 0;
+let discordDownSince = 0;
+
+async function restartSelf(reason) {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    console.error(`[WATCHDOG] Restarting: ${reason}`);
+    try { await saveDataNow(); } catch {}
+    try { await sendDiscord(`${SLEEP_PING} The REPD ranker restarted itself: ${reason}. It will be back in a minute.`, { ping: true, attempts: 2 }); } catch {}
+    process.exit(1);
+}
+
+function startWatchdog() {
+    const timer = setInterval(() => {
+        if (isShuttingDown) return;
+        const now = Date.now();
+
+        // Discord connection: only checked if the Discord bot was started
+        if (discordClient) {
+            if (discordClient.isReady()) {
+                discordDownSince = 0;
+            } else {
+                discordDownSince ||= now;
+                if (now - discordDownSince > STUCK_AFTER_MS) return void restartSelf('lost the connection to Discord for 5 minutes');
+            }
+        }
+
+        // One auto-rank check that never finishes would silently stop the ranker
+        if (isPolling && now - pollStartedAt > STUCK_AFTER_MS) return void restartSelf('an auto-rank check was stuck for 5 minutes');
+
+        if (now - lastHeartbeat >= HEARTBEAT_EVERY_MS) {
+            lastHeartbeat = now;
+            const mem = process.memoryUsage();
+            const up = Math.floor((now - bootTime) / 60000);
+            console.log(
+                `[HEARTBEAT] up ${Math.floor(up / 60)}h ${up % 60}m, memory ${Math.round(mem.rss / 1048576)} MB (heap ${Math.round(mem.heapUsed / 1048576)} MB), ` +
+                `Discord ${discordClient ? (discordClient.isReady() ? `ok, ping ${discordClient.ws.ping}ms` : 'DISCONNECTED') : 'off'}, ` +
+                `suspensions ${Object.keys(data.suspensions || {}).length}`
+            );
+        }
+    }, 60 * 1000);
+    timer.unref?.();
+}
+
+// ==================================================
 // MAIN
 // ==================================================
 async function start() {
@@ -2388,12 +2446,26 @@ async function start() {
         for (const [id, ts] of Object.entries(data.cooldowns || {})) {
             if (Date.now() - ts < TARGET_COOLDOWN_MS) targetLastChanged.set(Number(id), ts);
         }
-        if (dataReady && Object.keys(data.ranked || {}).length > 0) {
-            Object.assign(rankedBefore, data.ranked);
-            if (USE_UPSTASH) {
-                baselineDone = true; // the ranked list survived the restart, so no baseline is needed
-                console.log('[SYSTEM] Restored the ranked list from saved data. New Rank 1 members from while the bot was off will be ranked.');
-            }
+        // The "already ranked" list can come from ranked.json (read at startup), the saved data, or both
+        if (dataReady) Object.assign(rankedBefore, data.ranked || {});
+        const savedCount = Object.keys(rankedBefore).length;
+        const diskSurvivesRestarts = USE_UPSTASH ? dataReady : !process.env.RENDER; // Upstash, or a normal server/PC disk
+        if (BASELINE_MODE === 'auto') baselineDone = savedCount > 0 && diskSurvivesRestarts;
+
+        if (BASELINE_MODE === 'false') {
+            console.log('[SYSTEM] Startup like the original bot (BASELINE_ON_START=false): everyone at Rank ' + BASE_RANK_ID + ' who is not on the ranked list gets ranked.');
+        } else if (BASELINE_MODE === 'true') {
+            console.log(`[SYSTEM] BASELINE_ON_START=true: the first check skips everyone already at Rank ${BASE_RANK_ID}.`);
+        } else if (baselineDone) {
+            console.log(
+                `[SYSTEM] Normal startup: ${savedCount} member(s) are on the ranked list. ` +
+                `Everyone at Rank ${BASE_RANK_ID} who is not on it gets ranked now, including people who joined while the bot was off.`
+            );
+        } else {
+            console.log(
+                '[SYSTEM] No saved ranked list found, so the first check will skip everyone already at ' +
+                `Rank ${BASE_RANK_ID} and only rank people who show up after that. (Set BASELINE_ON_START=false to rank them all instead.)`
+            );
         }
         data.ranked = rankedBefore;
 
@@ -2402,6 +2474,7 @@ async function start() {
 
         startKeepAlive();
         scheduleReports();
+        startWatchdog();
 
         auditBotId = botUserId;
         startDiscordBot(); // runs alongside the ranker; a Discord problem never stops the ranking
@@ -2411,6 +2484,7 @@ async function start() {
         setInterval(async () => {
             if (isPolling || isShuttingDown) return;
             isPolling = true;
+            pollStartedAt = Date.now();
 
             try {
                 const rank1Members = await getRank1Members();
@@ -2440,6 +2514,7 @@ async function start() {
 
                 for (const player of rank1Members) {
                     if (isShuttingDown) break;
+                    pollStartedAt = Date.now(); // progress: a long backlog is fine, only a check that makes no progress counts as stuck
                     const uid = getUserId(player);
                     if (!uid || uid === botUserId) continue;
                     // One at a time (not all at once) so Roblox doesn't rate-limit us with 429s
@@ -2458,6 +2533,9 @@ async function start() {
     }
 }
 
+process.on('exit', (code) => {
+    console.log(`[SYSTEM] Process exiting with code ${code}`);
+});
 process.on('unhandledRejection', (reason) => {
     console.error('[UNHANDLED REJECTION]', reason?.message || reason);
 });
