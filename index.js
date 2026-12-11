@@ -5,7 +5,8 @@ const http = require('http');
 const noblox = require('noblox.js');
 const {
     Client, GatewayIntentBits, Events, ChannelType, SlashCommandBuilder,
-    ActionRowBuilder, ButtonBuilder, ButtonStyle, ComponentType
+    ActionRowBuilder, ButtonBuilder, ButtonStyle, ComponentType,
+    ModalBuilder, TextInputBuilder, TextInputStyle
 } = require('discord.js');
 
 const GROUP_ID = parseInt(process.env.GROUP_ID, 10);
@@ -161,7 +162,7 @@ const DATA_KEY = 'repd-ranker-data';
 const MAX_HISTORY = 3000;
 
 function emptyData() {
-    return { suspensions: {}, cooldowns: {}, history: [], ranked: {} };
+    return { suspensions: {}, cooldowns: {}, history: [], ranked: {}, requests: {} };
 }
 
 let data = emptyData();
@@ -194,7 +195,8 @@ function mergeData(saved, local) {
         suspensions: { ...saved.suspensions, ...local.suspensions },
         cooldowns: { ...saved.cooldowns, ...local.cooldowns },
         history: [...saved.history, ...local.history].sort((a, b) => a.t - b.t).slice(-MAX_HISTORY),
-        ranked: { ...saved.ranked, ...local.ranked }
+        ranked: { ...saved.ranked, ...local.ranked },
+        requests: { ...saved.requests, ...local.requests }
     };
 }
 
@@ -260,6 +262,10 @@ async function saveDataNow() {
     }
     for (const [id, ts] of Object.entries(data.ranked)) {
         if (now - ts > RANKED_TTL_MS) delete data.ranked[id];
+    }
+
+    for (const [id, req] of Object.entries(data.requests)) {
+        if (now - req.at > REQUEST_TTL_MS) delete data.requests[id];
     }
 
     try {
@@ -879,6 +885,27 @@ async function getLinkedRobloxId(discordId, guildId = DISCORD_GUILD_ID, token = 
     return id;
 }
 
+// Who the command is about: a picked Discord member (looked up with RoWifi) or a typed Roblox username.
+// Call it only after the reply has been deferred, because RoWifi can take a few seconds.
+async function getTargetName(interaction) {
+    const typed = (interaction.options.getString('username') || '').trim();
+    const picked = interaction.options.getUser('member');
+    if (typed && picked) return { error: 'Use either **member** or **username**, not both. Nothing was changed.' };
+    if (typed) return { name: typed };
+    if (!picked) return { error: 'Pick a **member** or type a Roblox **username**. Nothing was changed.' };
+
+    const token = interaction.guildId === DIV_GUILD_ID ? DIV_ROWIFI_TOKEN : ROWIFI_TOKEN;
+    if (!token) return { error: 'RoWifi is not set up for this server, so type the Roblox username instead.' };
+    try {
+        const robloxId = await getLinkedRobloxId(picked.id, interaction.guildId, token);
+        if (!robloxId) return { error: `<@${picked.id}> is not verified with RoWifi here. Type their Roblox username instead.` };
+        return { name: await withRetry(() => noblox.getUsernameFromId(robloxId), `getUsernameFromId ${robloxId}`) };
+    } catch (err) {
+        console.error('[ROWIFI] Member lookup failed:', err?.message || err);
+        return { error: 'I could not look that member up right now. Type their Roblox username instead.' };
+    }
+}
+
 // ---- Misuse alerts: pings Chief Rank in the staff-log thread ----
 const CHIEF_ROLE_ID = PERMISSION_TIERS.find((t) => t.key === 'chief').roleId;
 const MISUSE_RULES = {
@@ -1076,7 +1103,9 @@ async function handleRankCommand(interaction, command) {
     await interaction.deferReply();
     const reply = (msg) => interaction.editReply({ content: msg, components: [], allowedMentions: { parse: [] } });
 
-    const typedName = interaction.options.getString('username', true).trim();
+    const target = await getTargetName(interaction);
+    if (target.error) return reply(target.error);
+    const typedName = target.name;
     const wantedRank =
         command === 'setrank' ? interaction.options.getInteger('rank', true)
         : command === 'unsuspend' ? interaction.options.getInteger('rank')
@@ -1451,6 +1480,14 @@ const HISTORY_LABELS = {
     unsuspension: ['🟢', 'Unsuspension']
 };
 
+// How long since the bot last promoted this person in the main group (changes made on Roblox itself are not recorded)
+function lastPromotionText(userId) {
+    const last = [...data.history].reverse().find((h) => h.userId === userId && h.group === 'main' && h.type === 'promotion');
+    if (!last) return 'none recorded by the bot';
+    const days = Math.floor((Date.now() - last.t) / 86400000);
+    return `${days === 0 ? 'less than a day' : `${days} day${days === 1 ? '' : 's'}`} ago (<t:${Math.floor(last.t / 1000)}:d>)`;
+}
+
 async function handleProfile(interaction) {
     if (!canViewProfiles(interaction)) {
         await interaction.reply({ content: 'You do not have permission to use this command.', flags: EPHEMERAL });
@@ -1460,7 +1497,9 @@ async function handleProfile(interaction) {
     const reply = (msg) => interaction.editReply({ content: msg, allowedMentions: { parse: [] } });
 
     try {
-        const user = await findRobloxUser(interaction.options.getString('username', true).trim());
+        const target = await getTargetName(interaction);
+        if (target.error) return reply(target.error);
+        const user = await findRobloxUser(target.name);
         if (!user) return reply('Could not find that Roblox user.');
 
         const groups = [
@@ -1502,6 +1541,8 @@ async function handleProfile(interaction) {
             }
         }
 
+        lines.push('', `**Last main promotion:** ${lastPromotionText(user.userId)}`);
+
         const last = [...data.history].reverse().find((h) => h.userId === user.userId);
         if (last) {
             const [icon, label] = HISTORY_LABELS[last.type] || ['•', last.type];
@@ -1523,7 +1564,9 @@ async function handlePromotionHistory(interaction) {
     const reply = (msg) => interaction.editReply({ content: msg, allowedMentions: { parse: [] } });
 
     try {
-        const user = await findRobloxUser(interaction.options.getString('username', true).trim());
+        const target = await getTargetName(interaction);
+        if (target.error) return reply(target.error);
+        const user = await findRobloxUser(target.name);
         if (!user) return reply('Could not find that Roblox user.');
 
         const limit = interaction.options.getInteger('count') || 10;
@@ -1557,7 +1600,9 @@ async function handleRankInfo(interaction) {
 
     await interaction.deferReply({ flags: EPHEMERAL });
     const reply = (msg) => interaction.editReply({ content: msg, allowedMentions: { parse: [] } });
-    const typedName = interaction.options.getString('username', true).trim();
+    const target = await getTargetName(interaction);
+    if (target.error) return reply(target.error);
+    const typedName = target.name;
 
     try {
         let userId = null;
@@ -1719,6 +1764,442 @@ async function handleStaffSummary(interaction) {
     }
 }
 
+// ==================================================
+// /promotionrequest and /bulkpromote (MAIN group)
+// A request is posted with Approve / Deny buttons. Approving, and every bulk promotion, goes through the
+// same rules as the other rank commands: PERMISSION_TIERS (main-server roles), no self-ranking,
+// the per-member cooldown and the rank-change limit.
+// ==================================================
+const PROMO_REQUEST_CHANNEL_ID = process.env.PROMO_REQUEST_CHANNEL_ID || '1524195385134944309';
+const PROMO_PING_ROLE_NAME = 'Police Headquarters';
+const PROMO_PING_ROLE_ID = process.env.PROMO_PING_ROLE_ID || '1524211160411537488'; // Police Headquarters (Operations server)
+const REQUEST_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const MAX_REQUESTS = 5; // requests one person may post per RATE_WINDOW_MS (each one pings a role)
+const MAX_BULK = 10;
+const requestTimes = new Map(); // discordId -> timestamps
+const busyRequests = new Set(); // message IDs being decided right now
+
+function actionsLeft(discordUserId) {
+    isRateLimited(discordUserId); // drops expired entries
+    return Math.max(0, MAX_ACTIONS - (actionTimes.get(discordUserId) || []).length);
+}
+
+// Returns an error text if this staff member may not make rank changes at all right now
+async function checkActorLink(discordId, guildId = DISCORD_GUILD_ID, token = ROWIFI_TOKEN) {
+    if (!token) return { robloxId: null };
+    try {
+        const robloxId = await getLinkedRobloxId(discordId, guildId, token);
+        if (!robloxId) return { error: 'Your Discord account is not linked to Roblox with RoWifi in this server. Verify first.' };
+        return { robloxId };
+    } catch (err) {
+        console.error('[ROWIFI] Lookup failed:', err?.message || err);
+        return { error: 'I could not check your linked Roblox account with RoWifi right now. Try again in a minute.' };
+    }
+}
+
+// Checks one promotion without changing anything. wantedRank null = the next rank on the ladder.
+// Returns { userId, name, fromRank, toRank, fromName, toName } or { error }.
+async function planPromotion(interaction, tier, ownRobloxId, typedName, wantedRank, cmd, alerts = null) {
+    const user = await findRobloxUser(typedName);
+    if (!user) return { error: `**${typedName}**: no Roblox user with that name.` };
+    const { userId, name } = user;
+    const fail = (text) => ({ error: `**${name}**: ${text}` });
+
+    if (userId === auditBotId) return fail("I can't change my own rank.");
+    if (ownRobloxId === userId) {
+        await flagMisuse(interaction, tier, 'self_rank', `Command: /${cmd} on their own account (${name})`, alerts);
+        return fail("you can't change your own rank.");
+    }
+    const last = targetLastChanged.get(userId);
+    if (!tier.bypassTargetCooldown && last && Date.now() - last < TARGET_COOLDOWN_MS) {
+        return fail(`changed recently, locked until <t:${Math.ceil((last + TARGET_COOLDOWN_MS) / 1000)}:t>.`);
+    }
+
+    const roles = await getGroupRoles();
+    const [botRank, fromRank] = await Promise.all([
+        withRetry(() => noblox.getRankInGroup(GROUP_ID, auditBotId), 'getRankInGroup bot'),
+        withRetry(() => noblox.getRankInGroup(GROUP_ID, userId), `getRankInGroup ${userId}`)
+    ]);
+    const nameOf = (rank) => roles.find((r) => r.rank === rank)?.name || `Rank ${rank}`;
+
+    if (fromRank === 0) return fail('not in the group.');
+    if (fromRank === SUSPEND_RANK) return fail('suspended. Use /unsuspend first.');
+    if (fromRank >= botRank) return fail('their rank is equal to or higher than mine.');
+
+    const allowed = wantedRank === null ? isLadderRank : isSettableRank;
+    if (!allowed(tier, fromRank)) {
+        await flagMisuse(interaction, tier, 'over_limit', `Tried /${cmd} on ${name} (rank ${fromRank})`, alerts);
+        return fail(`is ${nameOf(fromRank)}, which your **${tier.label}** role can't change.`);
+    }
+
+    let toRank = wantedRank;
+    if (toRank === null) {
+        toRank = roles.map((r) => r.rank).filter((r) => isLadderRank(tier, r)).sort((a, b) => a - b).find((r) => r > fromRank);
+        if (toRank === undefined) return fail(`already at the highest rank you can promote to (${nameOf(fromRank)}).`);
+    } else {
+        if (!roles.some((r) => r.rank === toRank)) return fail(`there is no rank ${toRank}.`);
+        if (!isSettableRank(tier, toRank)) {
+            await flagMisuse(interaction, tier, 'over_limit', `Tried /${cmd} to rank ${toRank}`, alerts);
+            return fail(`your **${tier.label}** role can't set ${nameOf(toRank)}.`);
+        }
+        if (toRank <= fromRank) return fail(`is already ${nameOf(fromRank)}, so this would not be a promotion.`);
+    }
+    if (toRank >= botRank) return fail(`${nameOf(toRank)} is equal to or higher than my rank.`);
+
+    return { userId, name, fromRank, toRank, fromName: nameOf(fromRank), toName: nameOf(toRank) };
+}
+
+// Carries out a promotion that planPromotion approved. Returns { ok: true } or { error }.
+async function runPromotion(interaction, tier, plan, cmd) {
+    const { userId, name, fromRank, toRank, fromName, toName } = plan;
+    const fail = (text) => ({ error: `**${name}**: ${text}` });
+    if (isRateLimited(interaction.user.id)) return fail('you reached the rank-change limit.');
+    if (processingSet.has(userId)) return fail('being processed right now. Try again shortly.');
+    processingSet.add(userId);
+    try {
+        const last = targetLastChanged.get(userId);
+        if (!tier.bypassTargetCooldown && last && Date.now() - last < TARGET_COOLDOWN_MS) return fail('changed recently, so it is locked.');
+        const rankNow = await withRetry(() => noblox.getRankInGroup(GROUP_ID, userId), `getRankInGroup ${userId}`);
+        if (rankNow !== fromRank) return fail('their rank changed in the meantime.');
+        try {
+            await withRetry(() => noblox.setRank(GROUP_ID, userId, toRank), `setRank ${userId}`);
+        } catch (err) {
+            console.error(`[COMMAND] setRank failed for ${name} (${userId}):`, err?.message || err);
+            return fail('Roblox refused the rank change.');
+        }
+        recordAction(interaction.user.id);
+        markTargetChanged(userId);
+        recentlyRanked.set(userId, Date.now());
+        queueRankLog(name, fromName, toName, 'promotion');
+        addHistory({ userId, name, group: 'main', type: 'promotion', from: fromName, to: toName, fromRank, toRank, by: interaction.user.id, cmd });
+        console.log(`[COMMAND] ${interaction.user.tag} (${interaction.user.id}, ${tier.label}) /${cmd}: ${name} (${userId}) ${fromName} -> ${toName}`);
+        await postStaffLog(interaction, tier, cmd, name, userId, fromName, toName, 'promotion');
+        return { ok: true };
+    } finally {
+        processingSet.delete(userId);
+    }
+}
+
+async function handleBulkPromote(interaction) {
+    const tier = getTier(interaction);
+    if (interaction.guildId !== DISCORD_GUILD_ID || !tier) {
+        await interaction.reply({ content: 'You do not have permission to use this command.', flags: EPHEMERAL });
+        return;
+    }
+    if (isRateLimited(interaction.user.id)) {
+        await flagMisuse(interaction, tier, 'rate_limit', 'Last command: /bulkpromote');
+        await interaction.reply({
+            content: `Slow down: you can make at most ${MAX_ACTIONS} rank changes every ${RATE_WINDOW_MS / 60000} minutes.`,
+            flags: EPHEMERAL
+        });
+        return;
+    }
+
+    await interaction.deferReply();
+    const reply = (msg) => interaction.editReply({ content: msg.slice(0, 2000), components: [], allowedMentions: { parse: [] } });
+
+    // Split on commas, spaces or new lines and drop repeats
+    const seen = new Set();
+    const names = interaction.options.getString('usernames', true).split(/[\s,;]+/).filter((n) => {
+        const key = n.toLowerCase();
+        if (!n || seen.has(key)) return false;
+        seen.add(key);
+        return true;
+    });
+    if (!names.length) return reply('Give me at least one Roblox username.');
+    if (names.length > MAX_BULK) return reply(`That is ${names.length} names. The most per command is ${MAX_BULK}. Nobody was promoted.`);
+    const bad = names.filter((n) => !/^[A-Za-z0-9_]{3,20}$/.test(n));
+    if (bad.length) return reply(`These are not valid Roblox usernames: ${bad.map((n) => `\`${n.replace(/`/g, '').slice(0, 30)}\``).join(', ')}. Nobody was promoted.`);
+
+    try {
+        const link = await checkActorLink(interaction.user.id);
+        if (link.error) return reply(`${link.error} Nobody was promoted.`);
+
+        const plans = [];
+        const skipped = [];
+        for (const typed of names) {
+            try {
+                const plan = await planPromotion(interaction, tier, link.robloxId, typed, null, 'bulkpromote');
+                if (plan.error) skipped.push(plan.error);
+                else if (plans.some((p) => p.userId === plan.userId)) continue;
+                else plans.push(plan);
+            } catch (err) {
+                console.error(`[COMMAND] bulkpromote check failed for ${typed}:`, err?.message || err);
+                skipped.push(`**${typed}**: could not be checked.`);
+            }
+        }
+        const skippedText = skipped.length ? `\n\n**Skipped:**\n${skipped.join('\n')}` : '';
+        if (!plans.length) return reply(`Nobody can be promoted.${skippedText}`);
+        const left = actionsLeft(interaction.user.id);
+        if (plans.length > left) return reply(`You can only make ${left} more rank change(s) right now, but this needs ${plans.length}. Nobody was promoted.`);
+
+        const lines = plans.map((p) => `**${p.name}**: ${p.fromName} → **${p.toName}**`).join('\n');
+        if (!(await askConfirm(interaction, `Promote these ${plans.length} member(s)?\n${lines}${skippedText}`.slice(0, 1900)))) return;
+
+        const done = [];
+        for (const plan of plans) {
+            try {
+                const result = await runPromotion(interaction, tier, plan, 'bulkpromote');
+                if (result.error) skipped.push(result.error);
+                else done.push(`**${plan.name}**: ${plan.fromName} → **${plan.toName}**`);
+            } catch (err) {
+                console.error(`[COMMAND] bulkpromote failed for ${plan.name}:`, err?.message || err);
+                skipped.push(`**${plan.name}**: something went wrong. Check /rankinfo.`);
+            }
+            await sleep(500); // go easy on Roblox
+        }
+        return reply(
+            `✅ Promoted ${done.length} member(s).${done.length ? `\n${done.join('\n')}` : ''}` +
+            `${skipped.length ? `\n\n**Skipped:**\n${skipped.join('\n')}` : ''}`
+        );
+    } catch (err) {
+        console.error('[COMMAND] bulkpromote failed:', err?.message || err);
+        await reply('Something went wrong. Check the promotions log to see who was promoted.').catch(() => {});
+    }
+}
+
+// Staff who can already look people up, plus anyone who can approve requests
+function canUseRequests(interaction) {
+    return canViewProfiles(interaction) || Boolean(getApproverTier(interaction));
+}
+
+async function handlePendingRequests(interaction) {
+    if (!canUseRequests(interaction)) {
+        await interaction.reply({ content: 'You do not have permission to use this command.', flags: EPHEMERAL });
+        return;
+    }
+    await interaction.deferReply({ flags: EPHEMERAL });
+    const reply = (msg) => interaction.editReply({ content: msg, allowedMentions: { parse: [] } });
+
+    const channel = await discordClient.channels.fetch(PROMO_REQUEST_CHANNEL_ID).catch(() => null);
+    const roles = await getGroupRoles().catch(() => rolesCache.roles);
+    const nameOf = (rank) => roles.find((r) => r.rank === rank)?.name || `Rank ${rank}`;
+
+    const open = Object.entries(data.requests).sort(([, a], [, b]) => a.at - b.at); // oldest first
+    const lines = [];
+    let length = 0;
+    let hidden = 0;
+    for (const [id, r] of open) {
+        // A request whose message was deleted can't be answered any more, so drop it
+        if (channel && length < 1700) {
+            const gone = await channel.messages.fetch({ message: id, force: true }).then(() => false, (err) => err?.code === 10008);
+            if (gone) {
+                delete data.requests[id];
+                saveDataSoon();
+                continue;
+            }
+        }
+        const line =
+            `• **${r.name}**: ${nameOf(r.fromRank)} → **${nameOf(r.toRank)}** by <@${r.by}> <t:${Math.floor(r.at / 1000)}:R> ` +
+            `[open](https://discord.com/channels/${DIV_GUILD_ID}/${PROMO_REQUEST_CHANNEL_ID}/${id})`;
+        if (length + line.length > 1800) hidden++;
+        else {
+            lines.push(line);
+            length += line.length + 1;
+        }
+    }
+    if (!lines.length) return reply('There are no open promotion requests.');
+    return reply(`**Open promotion requests (${lines.length + hidden})**\n${lines.join('\n')}${hidden ? `\n…and ${hidden} more.` : ''}`);
+}
+
+async function handlePromotionRequest(interaction) {
+    if (!canUseRequests(interaction)) {
+        await interaction.reply({ content: 'You do not have permission to use this command.', flags: EPHEMERAL });
+        return;
+    }
+    const recent = (requestTimes.get(interaction.user.id) || []).filter((t) => Date.now() - t < RATE_WINDOW_MS);
+    if (recent.length >= MAX_REQUESTS) {
+        await interaction.reply({ content: `You can post at most ${MAX_REQUESTS} requests every ${RATE_WINDOW_MS / 60000} minutes.`, flags: EPHEMERAL });
+        return;
+    }
+
+    await interaction.deferReply({ flags: EPHEMERAL });
+    const reply = (msg) => interaction.editReply({ content: msg, allowedMentions: { parse: [] } });
+    const target = await getTargetName(interaction);
+    if (target.error) return reply(target.error);
+    const typedName = target.name;
+    const toRank = interaction.options.getInteger('newrank', true);
+    const reason = interaction.options.getString('reason', true).trim();
+    if (reason.length < MIN_REASON_LENGTH) return reply(`Please give a proper reason (at least ${MIN_REASON_LENGTH} characters).`);
+
+    try {
+        const user = await findRobloxUser(typedName);
+        if (!user) return reply(`Could not find a Roblox user named **${typedName}**.`);
+        const { userId, name } = user;
+
+        const roles = await getGroupRoles();
+        const fromRank = await withRetry(() => noblox.getRankInGroup(GROUP_ID, userId), `getRankInGroup ${userId}`);
+        const nameOf = (rank) => roles.find((r) => r.rank === rank)?.name || `Rank ${rank}`;
+        if (fromRank === 0) return reply(`**${name}** is not in the group.`);
+        if (fromRank === SUSPEND_RANK) return reply(`**${name}** is suspended.`);
+        // The highest tier decides what can be requested at all
+        if (!roles.some((r) => r.rank === toRank) || !isSettableRank(PERMISSION_TIERS[0], toRank)) return reply('That rank can not be requested. Pick one from the list.');
+        if (toRank <= fromRank) return reply(`**${name}** is already ${nameOf(fromRank)}, so that would not be a promotion.`);
+        if (Object.values(data.requests).some((r) => r.userId === userId)) return reply(`There is already an open request for **${name}**.`);
+
+        const channel = await discordClient.channels.fetch(PROMO_REQUEST_CHANNEL_ID).catch(() => null);
+        if (!channel || !channel.isTextBased()) return reply('I can not open the promotion-requests channel. Check that I can view it.');
+
+        const content =
+            `**Username:** ${name}\n` +
+            `**Current Rank:** ${nameOf(fromRank)}\n` +
+            `**New Rank:** ${nameOf(toRank)}\n` +
+            `**Reason:** ${reason}\n` +
+            `**Ping:** <@&${PROMO_PING_ROLE_ID}>\n` +
+            `-# Last promotion: ${lastPromotionText(userId)} • Requested by <@${interaction.user.id}>`;
+        const row = new ActionRowBuilder().addComponents(
+            new ButtonBuilder().setCustomId('promoreq:approve').setLabel('Approve').setStyle(ButtonStyle.Success),
+            new ButtonBuilder().setCustomId('promoreq:deny').setLabel('Deny').setStyle(ButtonStyle.Danger)
+        );
+        let message;
+        try {
+            message = await channel.send({ content, components: [row], allowedMentions: { parse: [], roles: [PROMO_PING_ROLE_ID] } });
+        } catch (err) {
+            console.error('[REQUEST] Could not post:', err?.message || err);
+            return reply('I could not post in the promotion-requests channel. Check that I can send messages there.');
+        }
+
+        data.requests[message.id] = { userId, name, fromRank, toRank, by: interaction.user.id, at: Date.now(), content };
+        saveDataSoon();
+        requestTimes.set(interaction.user.id, [...recent, Date.now()]);
+        return reply(`📨 Request posted: ${message.url}`);
+    } catch (err) {
+        console.error('[REQUEST] Failed:', err?.message || err);
+        await reply('Something went wrong, so the request may not have been posted.').catch(() => {});
+    }
+}
+
+// Who may decide a request: roles in the OPERATIONS server. Each one gets the rank limits of a tier in PERMISSION_TIERS.
+// Highest first, all matched by role ID.
+function getApproverTier(interaction) {
+    if (interaction.guildId !== DIV_GUILD_ID) return null;
+    const member = interaction.member;
+    const tierOf = (key, label) => ({ ...PERMISSION_TIERS.find((t) => t.key === key), label });
+
+    if (memberHasRole(member, '1524209420224041080')) return tierOf('cop', 'Chief of Police');
+    if (memberHasRole(member, DIV_CHIEF_ROLE_ID)) return tierOf('chief', 'Chief Ranks');
+    if (memberHasRole(member, DIV_OWNERSHIP_ROLE_ID)) return tierOf('chief', 'Ownership');
+    if (memberHasRole(member, PROMO_PING_ROLE_ID)) return tierOf('hq', PROMO_PING_ROLE_NAME);
+    return null;
+}
+
+// Handles the Approve / Deny buttons and the "why are you denying?" box that Deny opens
+async function handleRequestButton(interaction) {
+    const approve = interaction.customId === 'promoreq:approve';
+    const fromReasonBox = interaction.customId === 'promoreq:reason';
+    const id = interaction.message.id;
+
+    // Approvers must give a reason. The box has to be the first answer to the click, so it comes before anything slow.
+    const open = data.requests[id];
+    if (interaction.customId === 'promoreq:deny' && open && open.by !== interaction.user.id && getApproverTier(interaction)) {
+        const input = new TextInputBuilder()
+            .setCustomId('reason').setLabel('Why is this request denied?').setStyle(TextInputStyle.Paragraph)
+            .setRequired(true).setMinLength(MIN_REASON_LENGTH).setMaxLength(500);
+        await interaction.showModal(
+            new ModalBuilder().setCustomId('promoreq:reason').setTitle('Deny promotion request')
+                .addComponents(new ActionRowBuilder().addComponents(input))
+        );
+        return;
+    }
+    const denyReason = fromReasonBox ? interaction.fields.getTextInputValue('reason').trim() : '';
+
+    await interaction.deferReply({ flags: EPHEMERAL });
+    const reply = (msg) => interaction.editReply({ content: msg, allowedMentions: { parse: [] } });
+
+    const request = data.requests[id];
+    if (!request) return reply('This request is closed or I no longer have it. Nothing was changed.');
+    if (busyRequests.has(id)) return reply('Someone else is handling this request right now.');
+    busyRequests.add(id);
+
+    try {
+        const own = request.by === interaction.user.id;
+        const tier = getApproverTier(interaction);
+        // The requester may always withdraw with Deny, but never approve their own request
+        if (!tier && !(own && !approve)) return reply('Only Police Headquarters, Chief Ranks, Ownership or the Chief of Police (Operations server roles) can decide requests.');
+        if (own && approve) return reply("You can't approve your own request.");
+
+        if (approve) {
+            if (isRateLimited(interaction.user.id)) {
+                await flagMisuse(interaction, tier, 'rate_limit', 'Last action: approving a promotion request', DIV_ALERT_CONTEXT);
+                return reply('You reached the rank-change limit. Try again later.');
+            }
+            const link = await checkActorLink(interaction.user.id, DIV_GUILD_ID, DIV_ROWIFI_TOKEN);
+            if (link.error) return reply(`${link.error} Nothing was changed.`);
+            const plan = await planPromotion(interaction, tier, link.robloxId, request.name, request.toRank, 'promotionrequest', DIV_ALERT_CONTEXT);
+            if (plan.error) return reply(`${plan.error}\nNothing was changed.`);
+            if (plan.userId !== request.userId || plan.fromRank !== request.fromRank) {
+                return reply('Their account or rank changed since this was requested. Press Deny and make a new request.');
+            }
+            const result = await runPromotion(interaction, tier, plan, 'promotionrequest');
+            if (result.error) return reply(`${result.error}\nNothing was changed.`);
+        }
+
+        delete data.requests[id];
+        saveDataSoon();
+        const verdict = approve ? '✅ **Approved**' : own ? '↩️ **Withdrawn**' : '❌ **Denied**';
+        await interaction.message.edit({
+            content: (
+                `${request.content}\n\n${verdict} by <@${interaction.user.id}> • <t:${Math.floor(Date.now() / 1000)}:f>` +
+                `${denyReason ? `\n**Deny reason:** ${denyReason}` : ''}`
+            ).slice(0, 2000),
+            components: [],
+            allowedMentions: { parse: [] }
+        }).catch((err) => console.warn('[REQUEST] Could not update the message:', err?.message || err));
+        return reply(approve ? `Done. **${request.name}** was promoted.` : 'Request closed. No rank was changed.');
+    } catch (err) {
+        console.error('[REQUEST] Decision failed:', err?.message || err);
+        await reply('Something went wrong. Check /rankinfo before trying again.').catch(() => {});
+    } finally {
+        busyRequests.delete(id);
+    }
+}
+
+async function handleRequestAutocomplete(interaction) {
+    if (!canUseRequests(interaction)) return interaction.respond([]);
+    const typed = String(interaction.options.getFocused() || '').toLowerCase();
+    const choices = rolesCache.roles
+        .filter((r) => isSettableRank(PERMISSION_TIERS[0], r.rank))
+        .filter((r) => `${r.rank} ${r.name}`.toLowerCase().includes(typed))
+        .sort((a, b) => a.rank - b.rank)
+        .slice(0, 25)
+        .map((r) => ({ name: `${r.rank} - ${r.name}`.slice(0, 100), value: r.rank }));
+    return interaction.respond(choices);
+}
+
+// /info: a guide to every command. Only the person who runs it sees it. Keep it under Discord's 2000 characters.
+const INFO_TEXT = [
+    '## REPD Automation commands',
+    'For one person, choose **member** (verified with RoWifi) or type a Roblox **username**.',
+    '',
+    '**Main server: rank changes** (Police HQ and above)',
+    '`/promote` up one rank',
+    '`/demote` down one rank',
+    '`/setrank` set a specific rank',
+    '`/bulkpromote` promote up to 10 people one rank each',
+    '`/suspend` suspend with a reason and optional length',
+    '`/unsuspend` lift a suspension and restore their rank',
+    '`/rankinfo` check their rank and what you can do',
+    '`/staffsummary` rank changes per staff member (Chief Rank and CoP only)',
+    '',
+    '**Operations server: unit ranks** (unit role plus HR, HQ or higher)',
+    '`/divpromotion` up one unit rank',
+    '`/divdemotion` down one unit rank',
+    '`/divsetrank` set a specific unit rank',
+    '',
+    '**Both servers**',
+    '`/promotionrequest` ask for a main group promotion',
+    '`/pendingrequests` list open requests',
+    '`/profile` ranks, suspension and last promotion',
+    '`/promotionhistory` their recent rank changes',
+    '`/info` this guide',
+    '',
+    '-# Requests are approved or denied in Operations by Police Headquarters, Chief Ranks, Ownership or the Chief of Police. Approving promotes them automatically.'
+].join('\n');
+
+async function handleInfo(interaction) {
+    await interaction.reply({ content: INFO_TEXT, flags: EPHEMERAL, allowedMentions: { parse: [] } });
+}
+
 // Suggests the ranks the person is allowed to set while they type in /setrank
 async function handleRankAutocomplete(interaction) {
     const tier = getTier(interaction);
@@ -1750,19 +2231,46 @@ async function startDiscordBot() {
         console.warn('[ROWIFI] DIV_ROWIFI_TOKEN is not set. The "can\'t change your own rank" check is OFF for the divisional commands.');
     }
 
-    const usernameOption = (o) => o.setName('username').setDescription('Roblox username').setRequired(true);
+    const memberOption = (o) => o.setName('member').setDescription('Pick a Discord member (must be verified with RoWifi)');
+    const usernameOption = (o) => o.setName('username').setDescription('Or type a Roblox username');
+    // Discord wants required options listed before optional ones
+    const toCommandJSON = (c) => {
+        const json = c.toJSON();
+        return { ...json, options: [...(json.options || [])].sort((a, b) => Number(Boolean(b.required)) - Number(Boolean(a.required))) };
+    };
+    const requestCommand = new SlashCommandBuilder()
+        .setName('promotionrequest')
+        .setDescription('Ask Police Headquarters to promote someone')
+        .addUserOption(memberOption)
+            .addStringOption(usernameOption)
+        .addIntegerOption((o) => o.setName('newrank').setDescription('Rank you are requesting').setRequired(true).setAutocomplete(true))
+        .addStringOption((o) => o.setName('reason').setDescription('Why they should be promoted').setRequired(true).setMaxLength(900));
+    const pendingCommand = new SlashCommandBuilder().setName('pendingrequests').setDescription('List open promotion requests');
+    const infoCommand = new SlashCommandBuilder().setName('info').setDescription('What every command does (only you see it)');
     const commands = [
+        infoCommand,
+        requestCommand,
+        pendingCommand,
+        new SlashCommandBuilder()
+            .setName('bulkpromote')
+            .setDescription('Promote several people one rank each')
+            .addStringOption((o) =>
+                o.setName('usernames').setDescription('Up to 10 Roblox usernames, separated by spaces or commas').setRequired(true).setMaxLength(300)
+            ),
         new SlashCommandBuilder()
             .setName('promote')
             .setDescription('Promote a Roblox user to the next rank')
+            .addUserOption(memberOption)
             .addStringOption(usernameOption),
         new SlashCommandBuilder()
             .setName('demote')
             .setDescription('Demote a Roblox user to the previous rank')
+            .addUserOption(memberOption)
             .addStringOption(usernameOption),
         new SlashCommandBuilder()
             .setName('setrank')
             .setDescription('Set a Roblox user to a specific rank')
+            .addUserOption(memberOption)
             .addStringOption(usernameOption)
             .addIntegerOption((o) =>
                 o.setName('rank').setDescription('Rank to set').setRequired(true).setAutocomplete(true)
@@ -1776,10 +2284,12 @@ async function startDiscordBot() {
         new SlashCommandBuilder()
             .setName('rankinfo')
             .setDescription('Look up a Roblox user\'s rank and what you can do with it (changes nothing)')
+            .addUserOption(memberOption)
             .addStringOption(usernameOption),
         new SlashCommandBuilder()
             .setName('suspend')
             .setDescription('Suspend a Roblox user (the reason is recorded in the suspension thread)')
+            .addUserOption(memberOption)
             .addStringOption(usernameOption)
             .addStringOption((o) =>
                 o.setName('reason').setDescription('Why they are being suspended').setRequired(true).setMaxLength(900)
@@ -1790,6 +2300,7 @@ async function startDiscordBot() {
         new SlashCommandBuilder()
             .setName('unsuspend')
             .setDescription('Lift a suspension and put the person back at their old rank')
+            .addUserOption(memberOption)
             .addStringOption(usernameOption)
             .addIntegerOption((o) =>
                 o.setName('rank').setDescription('Rank to give (only needed if I have no saved old rank)').setAutocomplete(true)
@@ -1797,32 +2308,40 @@ async function startDiscordBot() {
         new SlashCommandBuilder()
             .setName('profile')
             .setDescription('Ranks in the main group and all units, plus any suspension (changes nothing)')
+            .addUserOption(memberOption)
             .addStringOption(usernameOption),
         new SlashCommandBuilder()
             .setName('promotionhistory')
             .setDescription('Recent rank changes made with the bot for one person (changes nothing)')
+            .addUserOption(memberOption)
             .addStringOption(usernameOption)
             .addIntegerOption((o) => o.setName('count').setDescription('How many entries (default 10)').setMinValue(1).setMaxValue(15))
-    ].map((c) => c.toJSON());
+    ].map(toCommandJSON);
 
     // Divisional commands live in the divisional server only
     const unitOption = (o) =>
         o.setName('unit').setDescription('Unit (you only see units you have the role for)').setRequired(true).setAutocomplete(true);
     const divCommands = [
+        infoCommand,
+        requestCommand,
+        pendingCommand,
         new SlashCommandBuilder()
             .setName('divpromotion')
             .setDescription('Promote someone one rank in a unit')
             .addStringOption(unitOption)
+            .addUserOption(memberOption)
             .addStringOption(usernameOption),
         new SlashCommandBuilder()
             .setName('divdemotion')
             .setDescription('Demote someone one rank in a unit')
             .addStringOption(unitOption)
+            .addUserOption(memberOption)
             .addStringOption(usernameOption),
         new SlashCommandBuilder()
             .setName('divsetrank')
             .setDescription('Set someone to a specific rank in a unit')
             .addStringOption(unitOption)
+            .addUserOption(memberOption)
             .addStringOption(usernameOption)
             .addIntegerOption((o) =>
                 o.setName('rank').setDescription('Unit rank to set').setRequired(true).setAutocomplete(true)
@@ -1830,13 +2349,15 @@ async function startDiscordBot() {
         new SlashCommandBuilder()
             .setName('profile')
             .setDescription('Ranks in the main group and all units, plus any suspension (changes nothing)')
+            .addUserOption(memberOption)
             .addStringOption(usernameOption),
         new SlashCommandBuilder()
             .setName('promotionhistory')
             .setDescription('Recent rank changes made with the bot for one person (changes nothing)')
+            .addUserOption(memberOption)
             .addStringOption(usernameOption)
             .addIntegerOption((o) => o.setName('count').setDescription('How many entries (default 10)').setMinValue(1).setMaxValue(15))
-    ].map((c) => c.toJSON());
+    ].map(toCommandJSON);
 
     const client = new Client({ intents: [GatewayIntentBits.Guilds] });
     discordClient = client;
@@ -1845,7 +2366,7 @@ async function startDiscordBot() {
         try {
             const guild = await c.guilds.fetch(DISCORD_GUILD_ID);
             await guild.commands.set(commands);
-            console.log(`[DISCORD] Logged in as ${c.user.tag}. Commands registered: /promote /demote /setrank /suspend /unsuspend /rankinfo /profile /promotionhistory /staffsummary`);
+            console.log(`[DISCORD] Logged in as ${c.user.tag}. Commands registered: /info /promotionrequest /pendingrequests /bulkpromote /promote /demote /setrank /suspend /unsuspend /rankinfo /profile /promotionhistory /staffsummary`);
         } catch (err) {
             console.error('[DISCORD] Could not register commands:', err?.message || err);
         }
@@ -1854,7 +2375,7 @@ async function startDiscordBot() {
         try {
             const divGuild = await c.guilds.fetch(DIV_GUILD_ID);
             await divGuild.commands.set(divCommands);
-            console.log('[DISCORD] Divisional commands registered: /divpromotion /divdemotion /divsetrank /profile /promotionhistory');
+            console.log('[DISCORD] Divisional commands registered: /info /promotionrequest /pendingrequests /divpromotion /divdemotion /divsetrank /profile /promotionhistory');
         } catch (err) {
             console.warn('[DISCORD] Could not register the divisional commands (is the bot in the divisional server?):', err?.message || err);
         }
@@ -1879,13 +2400,31 @@ async function startDiscordBot() {
 
     client.on(Events.InteractionCreate, async (interaction) => {
         try {
+            if (interaction.isModalSubmit()) {
+                if (interaction.customId === 'promoreq:reason') await handleRequestButton(interaction);
+                return;
+            }
+            if (interaction.isButton()) {
+                // The Confirm/Cancel buttons are handled where they are shown (askConfirm)
+                if (interaction.customId.startsWith('promoreq:')) await handleRequestButton(interaction);
+                return;
+            }
             if (interaction.isAutocomplete()) {
+                if (interaction.commandName === 'promotionrequest') return await handleRequestAutocomplete(interaction);
                 if (['setrank', 'unsuspend'].includes(interaction.commandName)) await handleRankAutocomplete(interaction);
                 else if (['divpromotion', 'divdemotion', 'divsetrank'].includes(interaction.commandName)) await handleDivAutocomplete(interaction);
                 return;
             }
             if (!interaction.isChatInputCommand()) return;
-            if (interaction.commandName === 'rankinfo') {
+            if (interaction.commandName === 'info') {
+                await handleInfo(interaction);
+            } else if (interaction.commandName === 'promotionrequest') {
+                await handlePromotionRequest(interaction);
+            } else if (interaction.commandName === 'pendingrequests') {
+                await handlePendingRequests(interaction);
+            } else if (interaction.commandName === 'bulkpromote') {
+                await handleBulkPromote(interaction);
+            } else if (interaction.commandName === 'rankinfo') {
                 await handleRankInfo(interaction);
             } else if (interaction.commandName === 'staffsummary') {
                 await handleStaffSummary(interaction);
@@ -2118,7 +2657,9 @@ async function handleDivCommand(interaction, command) {
 
     await interaction.deferReply();
     const reply = (msg) => interaction.editReply({ content: msg, components: [], allowedMentions: { parse: [] } });
-    const typedName = interaction.options.getString('username', true).trim();
+    const target = await getTargetName(interaction);
+    if (target.error) return reply(target.error);
+    const typedName = target.name;
     const wantedRank = command === 'setrank' ? interaction.options.getInteger('rank', true) : null;
 
     if (wantedRank !== null && (wantedRank < 1 || wantedRank > access.cap)) {
